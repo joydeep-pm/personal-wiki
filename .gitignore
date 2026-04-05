@@ -7,3 +7,4 @@ __pycache__/
 personal_wiki_workspace/
 personal_wiki_data/
 config.local.json
+.vercel

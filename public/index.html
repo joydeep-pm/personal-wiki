@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Personal Wiki</title>
+  <meta
+    name="description"
+    content="Local-first personal wiki builder for Obsidian notes, Notion snapshots, and X bookmarks."
+  />
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f0e6;
+      --panel: rgba(255, 252, 247, 0.9);
+      --panel-strong: #fffdf8;
+      --ink: #1f1813;
+      --muted: #6e665f;
+      --line: rgba(92, 69, 45, 0.14);
+      --accent: #b54c33;
+      --accent-deep: #7e2d1d;
+      --accent-soft: #f6e0d6;
+      --blue: #1d4f80;
+      --blue-soft: #dfe8f5;
+      --shadow: 0 20px 60px rgba(49, 34, 20, 0.08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top left, rgba(248, 220, 205, 0.7), transparent 28%),
+        radial-gradient(circle at top right, rgba(213, 227, 244, 0.9), transparent 30%),
+        linear-gradient(180deg, #fbf7f1 0%, var(--bg) 100%);
+    }
+    a { color: inherit; }
+    .shell {
+      width: min(1180px, calc(100vw - 32px));
+      margin: 0 auto;
+      padding: 28px 0 64px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 28px;
+    }
+    .brand {
+      text-decoration: none;
+      color: var(--ink);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.7rem;
+      letter-spacing: -0.03em;
+    }
+    .brand p {
+      margin: 5px 0 0;
+      color: var(--muted);
+      font-size: 0.96rem;
+      max-width: 50ch;
+    }
+    .nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .nav a,
+    .button {
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border-radius: 999px;
+      padding: 11px 15px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.8);
+      color: var(--ink);
+      font-size: 0.94rem;
+    }
+    .button.primary {
+      border: 0;
+      color: #fff8f4;
+      background: linear-gradient(135deg, var(--accent), var(--accent-deep));
+      box-shadow: 0 14px 28px rgba(126, 45, 29, 0.18);
+    }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: 34px;
+      border-radius: 28px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      box-shadow: var(--shadow);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      right: -50px;
+      bottom: -70px;
+      width: 240px;
+      height: 240px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(181, 76, 51, 0.14), transparent 70%);
+      pointer-events: none;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      padding: 8px 12px;
+      background: var(--blue-soft);
+      color: var(--blue);
+      border: 1px solid rgba(29, 79, 128, 0.1);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      font-size: 0.82rem;
+    }
+    .hero h2 {
+      margin: 18px 0 12px;
+      font-size: clamp(2.4rem, 5vw, 4.6rem);
+      line-height: 0.95;
+      letter-spacing: -0.05em;
+      max-width: 10ch;
+    }
+    .hero p {
+      margin: 0;
+      max-width: 62ch;
+      color: var(--muted);
+      font-size: 1.08rem;
+      line-height: 1.62;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 22px;
+    }
+    .grid {
+      display: grid;
+      gap: 22px;
+      margin-top: 22px;
+      grid-template-columns: minmax(0, 1.25fr) minmax(280px, 0.75fr);
+    }
+    .stack {
+      display: grid;
+      gap: 22px;
+    }
+    .card {
+      border-radius: 24px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      box-shadow: var(--shadow);
+      padding: 24px;
+    }
+    .card h3, .card h4 {
+      margin: 0 0 10px;
+      letter-spacing: -0.03em;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .metric-grid {
+      display: grid;
+      gap: 12px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      margin-top: 18px;
+    }
+    .metric {
+      border-radius: 18px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.82);
+      padding: 16px;
+    }
+    .metric strong {
+      display: block;
+      margin-bottom: 4px;
+      font-size: 1.45rem;
+    }
+    .muted { color: var(--muted); }
+    .feature-grid,
+    .route-grid {
+      display: grid;
+      gap: 12px;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      margin-top: 16px;
+    }
+    .feature,
+    .route {
+      border-radius: 18px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.82);
+      padding: 16px;
+    }
+    .feature strong,
+    .route code {
+      display: block;
+      margin-bottom: 8px;
+    }
+    code,
+    pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    pre {
+      margin: 16px 0 0;
+      padding: 16px;
+      border-radius: 18px;
+      border: 1px solid rgba(18, 23, 30, 0.08);
+      background: #1f1b18;
+      color: #f7efe7;
+      overflow: auto;
+    }
+    .callout {
+      border-radius: 20px;
+      border: 1px solid rgba(29, 79, 128, 0.12);
+      background: linear-gradient(180deg, rgba(223, 232, 245, 0.64), rgba(255, 255, 255, 0.84));
+      padding: 18px;
+    }
+    .footer {
+      margin-top: 28px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+    @media (max-width: 900px) {
+      .topbar, .grid { grid-template-columns: 1fr; display: grid; }
+      .metric-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="topbar">
+      <a class="brand" href="/">
+        <h1>Personal Wiki</h1>
+        <p>Local-first wiki builder for notes, Notion snapshots, and imported bookmark streams.</p>
+      </a>
+      <div class="nav">
+        <a href="https://github.com/joydeep-pm/personal-wiki">GitHub</a>
+        <a href="https://github.com/joydeep-pm/personal-wiki/blob/main/personal_wiki/README.md">Docs</a>
+      </div>
+    </div>
+
+    <section class="hero">
+      <span class="eyebrow">Local-First Knowledge System</span>
+      <h2>Your notes, collapsed into a usable wiki.</h2>
+      <p>
+        This project ingests markdown notes, optional Notion snapshots, and optional X bookmarks,
+        then builds a personal wiki with search, backlinks, absorbed concept pages, and a browser UI.
+        It is intentionally local-first: your real data stays with you.
+      </p>
+      <div class="hero-actions">
+        <a class="button primary" href="https://github.com/joydeep-pm/personal-wiki">Open the repo</a>
+        <a class="button" href="https://github.com/joydeep-pm/personal-wiki/blob/main/personal_wiki/config.sample.json">See sample config</a>
+      </div>
+      <div class="metric-grid">
+        <div class="metric">
+          <strong>Ingest</strong>
+          <span class="muted">Obsidian, markdown trees, Notion snapshots, Field Theory JSONL</span>
+        </div>
+        <div class="metric">
+          <strong>Absorb</strong>
+          <span class="muted">Synthesizes recurring notes into durable concept pages</span>
+        </div>
+        <div class="metric">
+          <strong>Browse</strong>
+          <span class="muted">Static wiki UI with articles, bookmark analytics, and search</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="grid">
+      <main class="stack">
+        <section class="card">
+          <h3>What Ships In The Builder</h3>
+          <div class="feature-grid">
+            <div class="feature">
+              <strong>Raw note normalization</strong>
+              <span class="muted">One entry per file in a clean raw layer before synthesis.</span>
+            </div>
+            <div class="feature">
+              <strong>Absorbed article layer</strong>
+              <span class="muted">Clusters related notes into reusable topic pages instead of chronological fragments.</span>
+            </div>
+            <div class="feature">
+              <strong>Bookmark analytics</strong>
+              <span class="muted">Track top authors, linked domains, language mix, and cadence from imported X bookmarks.</span>
+            </div>
+            <div class="feature">
+              <strong>Local ask flow</strong>
+              <span class="muted">Query the compiled wiki from the terminal or local server, optionally with OpenAI-backed synthesis.</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <h3>Generated UI Routes</h3>
+          <div class="route-grid">
+            <div class="route">
+              <code>/index.html</code>
+              <span class="muted">Main wiki home with source summaries and recent activity.</span>
+            </div>
+            <div class="route">
+              <code>/browse/index.html</code>
+              <span class="muted">Unified browser for notes, articles, and imported bookmarks.</span>
+            </div>
+            <div class="route">
+              <code>/bookmarks/index.html</code>
+              <span class="muted">Bookmark-specific view with search and engagement-aware sorting.</span>
+            </div>
+            <div class="route">
+              <code>/bookmarks/insights/index.html</code>
+              <span class="muted">Analytics view for authors, domains, languages, and recent cadence.</span>
+            </div>
+            <div class="route">
+              <code>/articles/index.html</code>
+              <span class="muted">Absorbed concept archive built from recurring folders and tags.</span>
+            </div>
+            <div class="route">
+              <code>/chat/index.html</code>
+              <span class="muted">Local ask flow backed by the compiled wiki and optional model synthesis.</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <h3>Run It Locally</h3>
+          <p>The real wiki is meant to run against your own notes. Clone the repo, point the config at your note roots, and build locally.</p>
+          <pre>python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python3 -m personal_wiki.cli all --config personal_wiki/config.sample.json
+python3 -m personal_wiki.cli serve --config personal_wiki/config.sample.json --port 4010</pre>
+        </section>
+      </main>
+
+      <aside class="stack">
+        <section class="card">
+          <h4>Why This Deployment Is Minimal</h4>
+          <p>
+            The actual product is a personal, data-backed wiki. A public Vercel deployment cannot safely ship
+            your private notes and bookmark archive, so this hosted page is the deployable project front door.
+          </p>
+        </section>
+        <section class="card">
+          <div class="callout">
+            <strong>Reality check</strong>
+            <p class="muted" style="margin-top:8px;">
+              GitHub pushes and hosted deployments are different targets. This repo now includes a valid Vercel surface,
+              while the full wiki experience still happens locally against your private corpus.
+            </p>
+          </div>
+        </section>
+        <section class="card">
+          <h4>Core Files</h4>
+          <p><code>personal_wiki/core.py</code> handles ingest, absorb, build, and site generation.</p>
+          <p style="margin-top:10px;"><code>personal_wiki/cli.py</code> exposes the local workflow commands.</p>
+          <p style="margin-top:10px;"><code>personal_wiki/config.sample.json</code> is the starting point for your own corpus.</p>
+        </section>
+      </aside>
+    </div>
+
+    <div class="footer">
+      Built as a local-first wiki compiler, not a hosted multi-tenant app.
+    </div>
+  </div>
+</body>
+</html>

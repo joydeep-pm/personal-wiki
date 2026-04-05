@@ -1,0 +1,2 @@
+"""Personal wiki package."""
+

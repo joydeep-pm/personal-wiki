@@ -1,0 +1,44 @@
+{
+  "workspace_dir": "/absolute/path/to/personal_wiki_workspace",
+  "absorb": {
+    "use_llm_if_available": true,
+    "model": "gpt-4.1-mini",
+    "request_timeout_seconds": 12,
+    "max_llm_clusters": 10,
+    "max_folder_clusters": 18,
+    "max_tag_clusters": 8,
+    "min_folder_entries": 2,
+    "min_tag_entries": 6,
+    "max_entries_per_cluster": 8,
+    "max_body_chars_per_entry": 1400,
+    "skip_tags": []
+  },
+  "sources": [
+    {
+      "name": "obsidian-vault",
+      "type": "obsidian",
+      "path": "/absolute/path/to/obsidian/vault",
+      "include": ["**/*.md"],
+      "exclude": [".obsidian/**", "Notion/**", "Linkedin Content/**", "gemini-scribe/**"]
+    },
+    {
+      "name": "notion-export",
+      "type": "notion_export",
+      "path": "/absolute/path/to/notion-export-root",
+      "include": ["**/*.md"],
+      "exclude": ["**/*.base"]
+    },
+    {
+      "name": "notion-connected",
+      "type": "notion_snapshot",
+      "path": "/absolute/path/to/personal_wiki_workspace/data/notion_connected",
+      "include": ["**/*.md"],
+      "exclude": []
+    },
+    {
+      "name": "x-bookmarks",
+      "type": "fieldtheory_jsonl",
+      "path": "~/.ft-bookmarks/bookmarks.jsonl"
+    }
+  ]
+}

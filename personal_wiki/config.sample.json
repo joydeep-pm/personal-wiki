@@ -1,0 +1,40 @@
+{
+  "workspace_dir": "personal_wiki_workspace",
+  "absorb": {
+    "use_llm_if_available": true,
+    "model": "gpt-4.1-mini",
+    "request_timeout_seconds": 12,
+    "max_llm_clusters": 10,
+    "max_folder_clusters": 18,
+    "max_tag_clusters": 8,
+    "min_folder_entries": 2,
+    "min_tag_entries": 6,
+    "max_entries_per_cluster": 8,
+    "max_body_chars_per_entry": 1400,
+    "skip_tags": []
+  },
+  "sources": [
+    {
+      "type": "obsidian",
+      "label": "daily-brief-vault",
+      "path": "/absolute/path/to/your/obsidian/vault",
+      "exclude": [
+        ".obsidian",
+        "Linkedin Content",
+        "gemini-scribe",
+        "Notion"
+      ]
+    },
+    {
+      "type": "markdown_tree",
+      "label": "notion-connected",
+      "path": "personal_wiki_data/notion_connected",
+      "exclude": []
+    },
+    {
+      "type": "fieldtheory_jsonl",
+      "label": "x-bookmarks",
+      "path": "~/.ft-bookmarks/bookmarks.jsonl"
+    }
+  ]
+}

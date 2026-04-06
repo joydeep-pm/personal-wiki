@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import re
 import shutil
 import textwrap
+import urllib.request
+import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from fnmatch import fnmatch
 from hashlib import sha1
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from xml.etree import ElementTree as ET
 
 import markdown
 import yaml
@@ -22,10 +27,64 @@ try:
 except Exception:  # pragma: no cover - optional at runtime
     OpenAI = None
 
+try:  # pragma: no cover - optional at runtime
+    from bs4 import BeautifulSoup
+except Exception:
+    BeautifulSoup = None
+
+try:  # pragma: no cover - optional at runtime
+    from pypdf import PdfReader
+except Exception:
+    PdfReader = None
+
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+DUAL_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]\s*\(\[([^\]]+)\]\([^)]+\)\)")
 INLINE_TAG_RE = re.compile(r"(?<!\w)#([A-Za-z][A-Za-z0-9_/\-]*)")
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 DATE_FOLDER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?: \d{2}h\d{2})?$")
+STOPWORD_TOKENS = {
+    "about",
+    "after",
+    "again",
+    "against",
+    "being",
+    "below",
+    "between",
+    "could",
+    "document",
+    "entry",
+    "file",
+    "from",
+    "have",
+    "into",
+    "just",
+    "like",
+    "main",
+    "more",
+    "note",
+    "notes",
+    "page",
+    "report",
+    "section",
+    "should",
+    "source",
+    "summary",
+    "than",
+    "that",
+    "their",
+    "there",
+    "these",
+    "this",
+    "topic",
+    "untitled",
+    "using",
+    "what",
+    "when",
+    "where",
+    "which",
+    "with",
+    "your",
+}
 
 
 @dataclass
@@ -77,6 +136,8 @@ class AbsorbedArticle:
     body: str
     tags: list[str]
     aliases: list[str]
+    confidence: str
+    source_count: int
     source_entry_ids: list[str]
     source_note_titles: list[str]
     source_paths: list[str]
@@ -94,6 +155,8 @@ class AbsorbedArticle:
             "summary": self.summary,
             "tags": self.tags,
             "aliases": self.aliases,
+            "confidence": self.confidence,
+            "source_count": self.source_count,
             "source_entry_ids": self.source_entry_ids,
             "source_note_titles": self.source_note_titles,
             "source_paths": self.source_paths,
@@ -117,7 +180,19 @@ class PageRef:
     page_id: str
     title: str
     url: str
+    markdown_path: str
     kind: str
+
+
+@dataclass
+class TopicWiki:
+    slug: str
+    title: str
+    description: str
+    tags: list[str]
+    folders: list[str]
+    source_names: list[str]
+    source_types: list[str]
 
 
 def default_absorb_config() -> dict[str, Any]:
@@ -135,6 +210,22 @@ def default_absorb_config() -> dict[str, Any]:
         "max_body_chars_per_entry": 1400,
         "skip_tags": [],
         "skip_source_types": ["fieldtheory_jsonl"],
+    }
+
+
+def default_semantic_config() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "use_embeddings_if_available": True,
+        "model": "text-embedding-3-small",
+        "dimensions": 512,
+        "batch_size": 32,
+        "max_body_chars": 2200,
+        "exclude_source_types": ["fieldtheory_jsonl"],
+        "min_similarity": 0.3,
+        "query_min_similarity": 0.18,
+        "max_related_neighbors": 6,
+        "max_query_hits": 12,
     }
 
 
@@ -156,11 +247,31 @@ def load_config(path: str | Path) -> dict[str, Any]:
             source_path = (root_dir / source_path).resolve()
         normalized["path"] = str(source_path)
         normalized_sources.append(normalized)
+    inbox_source = document_inbox_source(config)
+    if not any(item["type"] == "document_tree" and Path(item["path"]) == Path(inbox_source["path"]) for item in normalized_sources):
+        normalized_sources.append(inbox_source)
     config["sources"] = normalized_sources
 
     absorb = default_absorb_config()
     absorb.update(config.get("absorb", {}))
     config["absorb"] = absorb
+    semantic = default_semantic_config()
+    semantic.update(config.get("semantic", {}))
+    config["semantic"] = semantic
+    topic_wikis: list[dict[str, Any]] = []
+    for topic in config.get("topic_wikis", []):
+        normalized_topic = {
+            "slug": slugify(str(topic.get("slug") or topic.get("title") or topic.get("name") or "")),
+            "title": str(topic.get("title") or topic.get("name") or topic.get("slug") or "Untitled Topic").strip(),
+            "description": str(topic.get("description") or "").strip(),
+            "tags": sorted({tag.lower() for tag in ensure_list(topic.get("tags")) if tag.strip()}),
+            "folders": ensure_list(topic.get("folders")),
+            "source_names": [value.lower() for value in ensure_list(topic.get("source_names"))],
+            "source_types": [value.lower() for value in ensure_list(topic.get("source_types"))],
+        }
+        if normalized_topic["slug"]:
+            topic_wikis.append(normalized_topic)
+    config["topic_wikis"] = topic_wikis
     return config
 
 
@@ -172,6 +283,21 @@ def workspace_paths(config: dict[str, Any]) -> dict[str, Path]:
         "absorbed_dir": workspace / "absorbed",
         "wiki_dir": workspace / "wiki",
         "site_dir": workspace / "site",
+        "inbox_dir": workspace / "sources" / "inbox",
+        "add_log_path": workspace / "sources" / "inbox" / "_add_log.jsonl",
+        "semantic_cache_path": workspace / "semantic" / "cache.json",
+        "semantic_index_path": workspace / "semantic" / "index.json",
+    }
+
+
+def document_inbox_source(config: dict[str, Any]) -> dict[str, Any]:
+    paths = workspace_paths(config)
+    return {
+        "name": "document-inbox",
+        "type": "document_tree",
+        "path": str(paths["inbox_dir"]),
+        "include": ["**/*"],
+        "exclude": ["*.meta.json", "**/*.meta.json", "_add_log.jsonl"],
     }
 
 
@@ -298,10 +424,12 @@ def bookmark_metric(entry: Entry, key: str) -> int:
 def read_markdown_entry(source: dict[str, Any], path: Path) -> Entry:
     text = path.read_text(errors="ignore")
     frontmatter, body = split_frontmatter(text)
+    sidecar = read_sidecar_metadata(path)
+    frontmatter = {**sidecar, **frontmatter}
     rel_path = path.relative_to(Path(source["path"])).as_posix()
     title = extract_title(frontmatter, body, path.stem)
-    aliases = ensure_list(frontmatter.get("aliases"))
-    tags = sorted(set(ensure_list(frontmatter.get("tags")) + extract_inline_tags(body)))
+    aliases = sorted(set(ensure_list(sidecar.get("aliases")) + ensure_list(frontmatter.get("aliases"))))
+    tags = sorted(set(ensure_list(sidecar.get("tags")) + ensure_list(frontmatter.get("tags")) + extract_inline_tags(body)))
     entry_id = sha1(f"{source['name']}::{rel_path}".encode()).hexdigest()
     slug = f"{slugify(title)}-{entry_id[:8]}"
     folder = str(Path(rel_path).parent).replace(".", "").strip("/")
@@ -322,6 +450,153 @@ def read_markdown_entry(source: dict[str, Any], path: Path) -> Entry:
         excerpt=build_excerpt(body),
         body=body.strip(),
         frontmatter=frontmatter,
+    )
+
+
+def read_sidecar_metadata(path: Path) -> dict[str, Any]:
+    sidecar_path = Path(f"{path}.meta.json")
+    if not sidecar_path.exists():
+        return {}
+    try:
+        data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def html_to_text(text: str) -> tuple[str | None, str]:
+    if BeautifulSoup is not None:
+        soup = BeautifulSoup(text, "html.parser")
+        title = soup.title.string.strip() if soup.title and soup.title.string else None
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        extracted = soup.get_text("\n")
+        cleaned = "\n".join(line.strip() for line in extracted.splitlines() if line.strip())
+        return title, cleaned
+    title_match = re.search(r"<title>(.*?)</title>", text, flags=re.IGNORECASE | re.DOTALL)
+    title = unescape(title_match.group(1).strip()) if title_match else None
+    stripped = re.sub(r"<[^>]+>", " ", text)
+    cleaned = re.sub(r"\s+", " ", unescape(stripped)).strip()
+    return title, cleaned
+
+
+def pdf_to_text(path: Path) -> str:
+    if PdfReader is None:
+        return ""
+    try:
+        reader = PdfReader(str(path))
+    except Exception:
+        return ""
+    pages: list[str] = []
+    for page in reader.pages:
+        try:
+            pages.append(page.extract_text() or "")
+        except Exception:
+            continue
+    return "\n\n".join(part.strip() for part in pages if part.strip())
+
+
+def docx_to_text(path: Path) -> str:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read("word/document.xml")
+    except Exception:
+        return ""
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return ""
+    namespaces = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paragraphs: list[str] = []
+    for para in root.findall(".//w:p", namespaces):
+        texts = [node.text or "" for node in para.findall(".//w:t", namespaces)]
+        combined = "".join(texts).strip()
+        if combined:
+            paragraphs.append(combined)
+    return "\n\n".join(paragraphs)
+
+
+def guess_document_title(path: Path, body: str, sidecar: dict[str, Any]) -> str:
+    if isinstance(sidecar.get("title"), str) and sidecar["title"].strip():
+        return sidecar["title"].strip()
+    if body:
+        first_line = next((line.strip() for line in body.splitlines() if line.strip()), "")
+        if first_line:
+            return textwrap.shorten(first_line.lstrip("#").strip(), width=90, placeholder="...")
+    return path.stem.replace("-", " ").replace("_", " ").strip() or path.stem
+
+
+def render_document_body(path: Path, extracted_text: str, sidecar: dict[str, Any]) -> str:
+    meta_lines = [
+        f"- Original file: {path.name}",
+        f"- File type: {path.suffix.lower() or 'unknown'}",
+    ]
+    if sidecar.get("original_url"):
+        meta_lines.append(f"- Original URL: {sidecar['original_url']}")
+    if sidecar.get("imported_at"):
+        meta_lines.append(f"- Imported at: {sidecar['imported_at']}")
+    sections = [
+        "## Source Document",
+        *meta_lines,
+        "",
+        "## Extracted Text",
+        extracted_text.strip() or "No extractable text found.",
+    ]
+    return "\n".join(sections).strip()
+
+
+def read_document_entry(source: dict[str, Any], path: Path) -> Entry:
+    sidecar = read_sidecar_metadata(path)
+    suffix = path.suffix.lower()
+    extracted = ""
+    inferred_title: str | None = None
+    if suffix in {".md", ".markdown"}:
+        return read_markdown_entry(source, path)
+    if suffix in {".txt", ".text"}:
+        extracted = path.read_text(encoding="utf-8", errors="ignore")
+    elif suffix in {".html", ".htm"}:
+        raw_html = path.read_text(encoding="utf-8", errors="ignore")
+        inferred_title, extracted = html_to_text(raw_html)
+    elif suffix == ".pdf":
+        extracted = pdf_to_text(path)
+    elif suffix == ".docx":
+        extracted = docx_to_text(path)
+    else:
+        mime, _ = mimetypes.guess_type(path.name)
+        if mime and mime.startswith("text/"):
+            extracted = path.read_text(encoding="utf-8", errors="ignore")
+        else:
+            extracted = ""
+
+    rel_path = path.relative_to(Path(source["path"])).as_posix()
+    title = guess_document_title(path, inferred_title or extracted, {**sidecar, "title": sidecar.get("title") or inferred_title})
+    tags = sorted(
+        {
+            *ensure_list(sidecar.get("tags")),
+            "document",
+            f"ext-{suffix.lstrip('.') or 'unknown'}",
+        }
+    )
+    aliases = ensure_list(sidecar.get("aliases"))
+    body = render_document_body(path, extracted, sidecar)
+    entry_id = sha1(f"{source['name']}::{rel_path}".encode()).hexdigest()
+    imported_at = sidecar.get("imported_at")
+    return Entry(
+        id=entry_id,
+        title=title,
+        slug=f"{slugify(title)}-{entry_id[:8]}",
+        source_name=source["name"],
+        source_type=source["type"],
+        source_path=str(path),
+        relative_path=rel_path,
+        folder=str(Path(rel_path).parent).replace(".", "").strip("/"),
+        tags=tags,
+        aliases=aliases,
+        date=str(imported_at) if imported_at else None,
+        links=extract_wikilinks(body),
+        excerpt=build_excerpt(body),
+        body=body,
+        frontmatter={**sidecar, "detected_title": inferred_title, "file_extension": suffix.lower()},
     )
 
 
@@ -485,6 +760,8 @@ def iter_source_files(source: dict[str, Any]) -> list[Path]:
             if not path.is_file():
                 continue
             rel = path.relative_to(root).as_posix()
+            if rel.endswith(".meta.json"):
+                continue
             if path_matches(rel, excludes):
                 continue
             collected[rel] = path
@@ -494,7 +771,183 @@ def iter_source_files(source: dict[str, Any]) -> list[Path]:
 def read_source_entries(source: dict[str, Any]) -> list[Entry]:
     if source["type"] == "fieldtheory_jsonl":
         return read_fieldtheory_entries(source)
+    if source["type"] == "document_tree":
+        return [read_document_entry(source, path) for path in iter_source_files(source)]
     return [read_markdown_entry(source, path) for path in iter_source_files(source)]
+
+
+def is_url(value: str) -> bool:
+    parsed = urlparse(value)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def safe_inbox_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
+    return cleaned or "document"
+
+
+def unique_destination_path(directory: Path, name: str) -> Path:
+    candidate = directory / safe_inbox_filename(name)
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return directory / f"{stem}-{timestamp}{suffix}"
+
+
+def fetch_url_to_inbox(target: str, destination_dir: Path) -> tuple[Path, dict[str, Any]]:
+    request = urllib.request.Request(target, headers={"User-Agent": "personal-wiki/1.0"})
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+        payload = response.read()
+        content_type = response.headers.get_content_type()
+    parsed = urlparse(target)
+    file_name = Path(parsed.path).name
+    guessed_ext = Path(file_name).suffix.lower()
+    if not guessed_ext:
+        if content_type == "text/html":
+            guessed_ext = ".html"
+        elif content_type == "application/pdf":
+            guessed_ext = ".pdf"
+        else:
+            guessed_ext = ".txt"
+    if not file_name:
+        file_name = f"{slugify(parsed.netloc + '-' + (Path(parsed.path).stem or 'document'))}{guessed_ext}"
+    destination = unique_destination_path(destination_dir, file_name)
+    destination.write_bytes(payload)
+    return destination, {"original_url": target, "content_type": content_type}
+
+
+def append_add_log(config: dict[str, Any], payload: dict[str, Any]) -> None:
+    paths = workspace_paths(config)
+    log_path = paths["add_log_path"]
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def load_add_log(config: dict[str, Any], limit: int | None = None) -> list[dict[str, Any]]:
+    log_path = workspace_paths(config)["add_log_path"]
+    if not log_path.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    with log_path.open(encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                items.append(payload)
+    items.reverse()
+    return items[:limit] if limit is not None else items
+
+
+def add_document(
+    config: dict[str, Any],
+    target: str,
+    *,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    paths = workspace_paths(config)
+    inbox_dir = paths["inbox_dir"]
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    imported_at = datetime.now().isoformat(timespec="seconds")
+
+    source_meta: dict[str, Any]
+    if is_url(target):
+        saved_path, source_meta = fetch_url_to_inbox(target, inbox_dir)
+        source_kind = "url"
+        original_source = target
+    else:
+        origin_path = Path(target).expanduser().resolve()
+        if not origin_path.exists() or not origin_path.is_file():
+            raise FileNotFoundError(f"Document not found: {target}")
+        saved_path = unique_destination_path(inbox_dir, origin_path.name)
+        shutil.copy2(origin_path, saved_path)
+        source_kind = "file"
+        original_source = str(origin_path)
+        source_meta = {}
+
+    sidecar = {
+        "title": title,
+        "tags": tags or [],
+        "aliases": aliases or [],
+        "imported_at": imported_at,
+        "source_kind": source_kind,
+        "original_source": original_source,
+        **source_meta,
+    }
+    sidecar = {key: value for key, value in sidecar.items() if value not in (None, [], "")}
+    Path(f"{saved_path}.meta.json").write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
+    append_add_log(
+        config,
+        {
+            "imported_at": imported_at,
+            "saved_path": str(saved_path),
+            "source_kind": source_kind,
+            "original_source": original_source,
+            "title": title or saved_path.stem,
+            "tags": tags or [],
+        },
+    )
+    return {
+        "saved_path": str(saved_path),
+        "sidecar_path": f"{saved_path}.meta.json",
+        "source_kind": source_kind,
+        "original_source": original_source,
+        "imported_at": imported_at,
+    }
+
+
+def add_uploaded_document(
+    config: dict[str, Any],
+    filename: str,
+    data: bytes,
+    *,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    paths = workspace_paths(config)
+    inbox_dir = paths["inbox_dir"]
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    imported_at = datetime.now().isoformat(timespec="seconds")
+    destination = unique_destination_path(inbox_dir, filename or "upload.bin")
+    destination.write_bytes(data)
+    sidecar = {
+        "title": title,
+        "tags": tags or [],
+        "aliases": aliases or [],
+        "imported_at": imported_at,
+        "source_kind": "upload",
+        "original_source": filename or "uploaded-file",
+    }
+    sidecar = {key: value for key, value in sidecar.items() if value not in (None, [], "")}
+    Path(f"{destination}.meta.json").write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
+    append_add_log(
+        config,
+        {
+            "imported_at": imported_at,
+            "saved_path": str(destination),
+            "source_kind": "upload",
+            "original_source": filename or "uploaded-file",
+            "title": title or Path(filename or "upload").stem,
+            "tags": tags or [],
+        },
+    )
+    return {
+        "saved_path": str(destination),
+        "sidecar_path": f"{destination}.meta.json",
+        "source_kind": "upload",
+        "original_source": filename or "uploaded-file",
+        "imported_at": imported_at,
+    }
 
 
 def ingest_sources(config: dict[str, Any]) -> list[Entry]:
@@ -565,6 +1018,8 @@ def load_absorbed_articles(config: dict[str, Any]) -> list[AbsorbedArticle]:
                 body=body.strip(),
                 tags=meta.get("tags", []),
                 aliases=meta.get("aliases", []),
+                confidence=meta.get("confidence", "medium"),
+                source_count=int(meta.get("source_count", len(meta.get("source_entry_ids", [])))),
                 source_entry_ids=meta.get("source_entry_ids", []),
                 source_note_titles=meta.get("source_note_titles", []),
                 source_paths=meta.get("source_paths", []),
@@ -748,6 +1203,270 @@ def load_openai_client(config: dict[str, Any]) -> tuple[Any | None, str | None]:
     ), config["absorb"]["model"]
 
 
+def load_openai_embedding_client(config: dict[str, Any]) -> tuple[Any | None, str | None, int | None]:
+    semantic = config.get("semantic", {})
+    if not semantic.get("enabled", True) or not semantic.get("use_embeddings_if_available", True):
+        return None, None, None
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key or OpenAI is None:
+        return None, None, None
+    model = str(semantic.get("model") or "text-embedding-3-small")
+    dimensions = semantic.get("dimensions")
+    return (
+        OpenAI(
+            api_key=api_key,
+            timeout=45.0,
+            max_retries=1,
+        ),
+        model,
+        int(dimensions) if dimensions else None,
+    )
+
+
+def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = sum(a * a for a in vec_a) ** 0.5
+    norm_b = sum(b * b for b in vec_b) ** 0.5
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def semantic_text_for_entry(entry: Entry, max_body_chars: int) -> str:
+    parts = [
+        entry.title,
+        " ".join(entry.aliases),
+        " ".join(entry.tags),
+        entry.folder,
+        entry.excerpt,
+        truncate_text(entry.body, max_body_chars),
+    ]
+    return "\n".join(part for part in parts if part).strip()
+
+
+def semantic_text_for_article(article: AbsorbedArticle, max_body_chars: int) -> str:
+    parts = [
+        article.title,
+        " ".join(article.aliases),
+        " ".join(article.tags),
+        article.cluster_key,
+        article.summary,
+        truncate_text(article.body, max_body_chars),
+    ]
+    return "\n".join(part for part in parts if part).strip()
+
+
+def semantic_candidates(
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    config: dict[str, Any],
+    entry_scopes: dict[str, list[str]] | None = None,
+    article_scopes: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    semantic = config.get("semantic", {})
+    excluded_source_types = {value.lower() for value in semantic.get("exclude_source_types", [])}
+    max_body_chars = int(semantic.get("max_body_chars", 2200))
+    candidates: list[dict[str, Any]] = []
+
+    for entry in entries:
+        if entry.source_type.lower() in excluded_source_types:
+            continue
+        text = semantic_text_for_entry(entry, max_body_chars)
+        if not text:
+            continue
+        candidates.append(
+            {
+                "page_id": f"entry:{entry.id}",
+                "title": entry.title,
+                "url": f"/entries/{entry.slug}.html",
+                "kind": "note",
+                "source_type": entry.source_type,
+                "source_name": entry.source_name,
+                "tags": entry.tags,
+                "scopes": (entry_scopes or {}).get(entry.id, []),
+                "fingerprint": sha1(text.encode("utf-8")).hexdigest(),
+                "text": text,
+            }
+        )
+
+    for article in articles:
+        text = semantic_text_for_article(article, max_body_chars)
+        if not text:
+            continue
+        candidates.append(
+            {
+                "page_id": f"article:{article.id}",
+                "title": article.title,
+                "url": f"/articles/{article.slug}.html",
+                "kind": "article",
+                "source_type": "article",
+                "source_name": article.generated_with,
+                "tags": article.tags,
+                "scopes": (article_scopes or {}).get(article.id, []),
+                "fingerprint": sha1(text.encode("utf-8")).hexdigest(),
+                "text": text,
+            }
+        )
+
+    return candidates
+
+
+def load_json_file(path: Path) -> Any:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+
+
+def save_json_file(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def build_semantic_index(
+    config: dict[str, Any],
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    entry_scopes: dict[str, list[str]] | None = None,
+    article_scopes: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    semantic = config.get("semantic", {})
+    if not semantic.get("enabled", True):
+        return {"enabled": False, "items": []}
+
+    paths = workspace_paths(config)
+    cache_path = paths["semantic_cache_path"]
+    cache_payload = load_json_file(cache_path) or {}
+    cached_items = cache_payload.get("items", {}) if isinstance(cache_payload, dict) else {}
+
+    items = semantic_candidates(entries, articles, config, entry_scopes, article_scopes)
+    client, model, dimensions = load_openai_embedding_client(config)
+    batch_size = int(semantic.get("batch_size", 32))
+
+    fresh_items: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for item in items:
+        cached = cached_items.get(item["page_id"]) if isinstance(cached_items, dict) else None
+        if (
+            isinstance(cached, dict)
+            and cached.get("fingerprint") == item["fingerprint"]
+            and isinstance(cached.get("vector"), list)
+        ):
+            item["vector"] = cached["vector"]
+            fresh_items.append(item)
+        else:
+            missing.append(item)
+
+    if client is not None and model is not None and missing:
+        for start in range(0, len(missing), batch_size):
+            chunk = missing[start : start + batch_size]
+            payload: dict[str, Any] = {"model": model, "input": [item["text"] for item in chunk]}
+            if dimensions and model.startswith("text-embedding-3"):
+                payload["dimensions"] = dimensions
+            response = client.embeddings.create(**payload)
+            for item, embedding in zip(chunk, response.data):
+                item["vector"] = list(embedding.embedding)
+                fresh_items.append(item)
+
+    fresh_items.sort(key=lambda item: item["page_id"])
+    serializable_items = [
+        {
+            "page_id": item["page_id"],
+            "title": item["title"],
+            "url": item["url"],
+            "kind": item["kind"],
+            "source_type": item["source_type"],
+            "source_name": item["source_name"],
+            "tags": item["tags"],
+            "scopes": item["scopes"],
+            "fingerprint": item["fingerprint"],
+            "vector": item.get("vector"),
+        }
+        for item in fresh_items
+        if item.get("vector")
+    ]
+    save_json_file(
+        cache_path,
+        {
+            "model": model or cache_payload.get("model") if isinstance(cache_payload, dict) else None,
+            "dimensions": dimensions if dimensions is not None else cache_payload.get("dimensions") if isinstance(cache_payload, dict) else None,
+            "items": {item["page_id"]: item for item in serializable_items},
+        },
+    )
+    save_json_file(
+        paths["semantic_index_path"],
+        {
+            "enabled": True,
+            "model": model or cache_payload.get("model") if isinstance(cache_payload, dict) else None,
+            "dimensions": dimensions if dimensions is not None else cache_payload.get("dimensions") if isinstance(cache_payload, dict) else None,
+            "items": serializable_items,
+        },
+    )
+    return {
+        "enabled": True,
+        "model": model,
+        "dimensions": dimensions,
+        "items": serializable_items,
+    }
+
+
+def load_semantic_index(config: dict[str, Any]) -> dict[str, Any]:
+    payload = load_json_file(workspace_paths(config)["semantic_index_path"])
+    return payload if isinstance(payload, dict) else {"enabled": False, "items": []}
+
+
+def semantic_hits_for_query(config: dict[str, Any], query: str, scope: str | None = None) -> list[dict[str, Any]]:
+    semantic = config.get("semantic", {})
+    semantic_index = load_semantic_index(config)
+    items = semantic_index.get("items", []) if isinstance(semantic_index, dict) else []
+    if not items:
+        return []
+    client, model, dimensions = load_openai_embedding_client(config)
+    if client is None or model is None:
+        return []
+    payload: dict[str, Any] = {"model": model, "input": [query]}
+    if dimensions and model.startswith("text-embedding-3"):
+        payload["dimensions"] = dimensions
+    response = client.embeddings.create(**payload)
+    query_vector = list(response.data[0].embedding)
+    threshold = float(semantic.get("query_min_similarity", 0.18))
+    hits: list[dict[str, Any]] = []
+    for item in items:
+        if scope and scope not in item.get("scopes", []):
+            continue
+        score = cosine_similarity(query_vector, item.get("vector") or [])
+        if score >= threshold:
+            hits.append(
+                {
+                    "page_id": item["page_id"],
+                    "score": score,
+                    "title": item["title"],
+                    "url": item["url"],
+                    "kind": item["kind"],
+                    "source_name": item["source_name"],
+                    "source_type": item["source_type"],
+                }
+            )
+    hits.sort(key=lambda item: (-item["score"], item["title"].lower()))
+    return hits[: int(semantic.get("max_query_hits", 12))]
+
+
+def compute_article_confidence(cluster: Cluster, generated_with: str, generation_error: str | None) -> str:
+    note_count = len(cluster.entries)
+    unique_tags = len({tag for entry in cluster.entries for tag in entry.tags})
+    if generation_error:
+        return "low"
+    if note_count >= 6 and unique_tags >= 4 and generated_with.startswith("openai:"):
+        return "high"
+    if note_count >= 4:
+        return "medium"
+    return "low"
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
     stripped = text.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
@@ -843,12 +1562,24 @@ def synthesize_article_fallback(cluster: Cluster) -> dict[str, Any]:
     }
 
 
-def build_query_results(entries: list[Entry], articles: list[AbsorbedArticle], query: str, limit: int = 8) -> list[dict[str, Any]]:
+def build_query_results(
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    query: str,
+    limit: int = 8,
+    *,
+    scope: str | None = None,
+    entry_scopes: dict[str, list[str]] | None = None,
+    article_scopes: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
     terms = TOKEN_RE.findall(query.lower())
     ranked: list[tuple[int, dict[str, Any]]] = []
 
     for entry in entries:
+        if scope and scope not in (entry_scopes or {}).get(entry.id, []):
+            continue
         title_text = entry.title.lower()
+        alias_text = " ".join(entry.aliases).lower()
         tag_text = " ".join(entry.tags).lower()
         folder_text = entry.folder.lower()
         excerpt_text = entry.excerpt.lower()
@@ -859,6 +1590,8 @@ def build_query_results(entries: list[Entry], articles: list[AbsorbedArticle], q
             term_score = 0
             if term in title_text:
                 term_score += 12
+            if term in alias_text:
+                term_score += 7
             if term in tag_text:
                 term_score += 8
             if term in folder_text:
@@ -890,7 +1623,10 @@ def build_query_results(entries: list[Entry], articles: list[AbsorbedArticle], q
             )
 
     for article in articles:
+        if scope and scope not in (article_scopes or {}).get(article.id, []):
+            continue
         title_text = article.title.lower()
+        alias_text = " ".join(article.aliases).lower()
         tag_text = " ".join(article.tags).lower()
         cluster_text = f"{article.cluster_type} {article.cluster_key}".lower()
         summary_text = article.summary.lower()
@@ -901,6 +1637,8 @@ def build_query_results(entries: list[Entry], articles: list[AbsorbedArticle], q
             term_score = 0
             if term in title_text:
                 term_score += 16
+            if term in alias_text:
+                term_score += 9
             if term in tag_text:
                 term_score += 9
             if term in cluster_text:
@@ -933,6 +1671,66 @@ def build_query_results(entries: list[Entry], articles: list[AbsorbedArticle], q
 
     ranked.sort(key=lambda item: (-item[0], item[1]["title"].lower()))
     return [item for _, item in ranked[:limit]]
+
+
+def merge_query_results(
+    lexical_results: list[dict[str, Any]],
+    semantic_hits: list[dict[str, Any]],
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    limit: int,
+) -> list[dict[str, Any]]:
+    entries_by_page_id = {f"entry:{entry.id}": entry for entry in entries}
+    articles_by_page_id = {f"article:{article.id}": article for article in articles}
+    merged: dict[str, dict[str, Any]] = {}
+
+    for rank, item in enumerate(lexical_results):
+        key = item["url"]
+        merged[key] = {**item, "hybrid_score": float(item.get("score", 0)) + max(0, (limit - rank))}
+
+    for rank, hit in enumerate(semantic_hits):
+        page_id = hit["page_id"]
+        if page_id in entries_by_page_id:
+            entry = entries_by_page_id[page_id]
+            item = {
+                "score": round(hit["score"] * 100, 3),
+                "title": entry.title,
+                "slug": entry.slug,
+                "folder": entry.folder,
+                "source_name": entry.source_name,
+                "excerpt": entry.excerpt,
+                "kind": "note",
+                "url": f"/entries/{entry.slug}.html",
+            }
+        elif page_id in articles_by_page_id:
+            article = articles_by_page_id[page_id]
+            item = {
+                "score": round(hit["score"] * 100, 3),
+                "title": article.title,
+                "slug": article.slug,
+                "folder": article.cluster_key,
+                "source_name": article.generated_with,
+                "excerpt": article.summary,
+                "kind": "article",
+                "url": f"/articles/{article.slug}.html",
+            }
+        else:
+            continue
+        key = item["url"]
+        boost = float(item["score"]) + max(0, (limit - rank))
+        if key in merged:
+            merged[key]["hybrid_score"] = max(float(merged[key].get("hybrid_score", 0)), float(merged[key].get("score", 0)) + boost)
+        else:
+            item["hybrid_score"] = boost
+            merged[key] = item
+
+    ordered = sorted(
+        merged.values(),
+        key=lambda item: (-float(item.get("hybrid_score", 0)), item["title"].lower()),
+    )
+    for item in ordered:
+        item.pop("hybrid_score", None)
+    return ordered[:limit]
 
 
 def build_result_context(
@@ -972,6 +1770,8 @@ def build_hosted_query_corpus(
 ) -> list[dict[str, Any]]:
     entries = load_raw_entries(config)
     articles = load_absorbed_articles(config)
+    topics = load_topic_wikis(config)
+    entry_scopes, article_scopes = build_topic_memberships(entries, articles, topics)
     corpus: list[dict[str, Any]] = []
 
     for entry in entries:
@@ -984,10 +1784,12 @@ def build_hosted_query_corpus(
                 "source_name": entry.source_name,
                 "source_type": entry.source_type,
                 "tags": entry.tags,
+                "aliases": entry.aliases,
                 "excerpt": entry.excerpt,
                 "content": truncate_text(entry.body, note_char_limit),
                 "url": f"/entries/{entry.slug}.html",
                 "date": entry.date,
+                "scopes": entry_scopes.get(entry.id, []),
             }
         )
 
@@ -1001,10 +1803,12 @@ def build_hosted_query_corpus(
                 "source_name": article.generated_with,
                 "source_type": "article",
                 "tags": article.tags,
+                "aliases": article.aliases,
                 "excerpt": article.summary,
                 "content": truncate_text(article.body, article_char_limit),
                 "url": f"/articles/{article.slug}.html",
                 "date": None,
+                "scopes": article_scopes.get(article.id, []),
             }
         )
 
@@ -1018,10 +1822,22 @@ def fallback_answer_from_sources(query: str, contextual_sources: list[dict[str, 
     return "\n".join(lines)
 
 
-def answer_query(config: dict[str, Any], query: str, limit: int = 6) -> dict[str, Any]:
+def answer_query(config: dict[str, Any], query: str, limit: int = 6, scope: str | None = None) -> dict[str, Any]:
     entries = load_raw_entries(config)
     articles = load_absorbed_articles(config)
-    results = build_query_results(entries, articles, query, limit=limit)
+    topics = load_topic_wikis(config)
+    entry_scopes, article_scopes = build_topic_memberships(entries, articles, topics)
+    lexical_results = build_query_results(
+        entries,
+        articles,
+        query,
+        limit=limit,
+        scope=scope,
+        entry_scopes=entry_scopes,
+        article_scopes=article_scopes,
+    )
+    semantic_hits = semantic_hits_for_query(config, query, scope=scope)
+    results = merge_query_results(lexical_results, semantic_hits, entries, articles, limit)
     if not results:
         return {
             "mode": "fallback",
@@ -1073,6 +1889,187 @@ def answer_query(config: dict[str, Any], query: str, limit: int = 6) -> dict[str
         "mode": "fallback",
         "answer": fallback_answer_from_sources(query, contextual_sources),
         "sources": results[:limit],
+    }
+
+
+def _strip_link_markup_for_target(text: str, target: str) -> tuple[str, int]:
+    normalized_target = normalize_title(target)
+    replacements = 0
+
+    def replace_dual(match: re.Match[str]) -> str:
+        nonlocal replacements
+        token = match.group(1).strip()
+        label = match.group(2).strip()
+        token_target = token.split("|", 1)[0].strip()
+        token_label = token.split("|", 1)[1].strip() if "|" in token else token_target
+        if normalize_title(token_target) != normalized_target:
+            return match.group(0)
+        replacements += 1
+        return label or token_label
+
+    def replace_single(match: re.Match[str]) -> str:
+        nonlocal replacements
+        token = match.group(1).strip()
+        token_target = token.split("|", 1)[0].strip()
+        token_label = token.split("|", 1)[1].strip() if "|" in token else token_target
+        if normalize_title(token_target) != normalized_target:
+            return match.group(0)
+        replacements += 1
+        return token_label
+
+    text = DUAL_WIKILINK_RE.sub(replace_dual, text)
+    text = WIKILINK_RE.sub(replace_single, text)
+    return text, replacements
+
+
+def apply_lint_fixes(issues: list[dict[str, str]]) -> dict[str, int]:
+    fixes_by_file: defaultdict[str, set[str]] = defaultdict(set)
+    for issue in issues:
+        if issue.get("kind") not in {"ambiguous-link", "unresolved-link"}:
+            continue
+        file_path = issue.get("file")
+        detail = issue.get("detail", "")
+        if not file_path or not detail:
+            continue
+        fixes_by_file[file_path].add(detail)
+
+    fixed_files = 0
+    fixed_links = 0
+    for file_path, targets in fixes_by_file.items():
+        path = Path(file_path)
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        original = text
+        local_fixes = 0
+        for target in sorted(targets, key=len, reverse=True):
+            text, replacements = _strip_link_markup_for_target(text, target)
+            local_fixes += replacements
+        if text != original:
+            path.write_text(text, encoding="utf-8")
+            fixed_files += 1
+            fixed_links += local_fixes
+    return {"fixed_files": fixed_files, "fixed_links": fixed_links}
+
+
+def lint_wiki(config: dict[str, Any], *, fix: bool = False) -> dict[str, Any]:
+    entries = load_raw_entries(config)
+    articles = load_absorbed_articles(config)
+    topics = load_topic_wikis(config)
+    link_index, page_refs = build_link_index(entries, articles)
+    paths = workspace_paths(config)
+    issues: list[dict[str, str]] = []
+
+    def add_issue(severity: str, kind: str, page: str, detail: str, file_path: str | None = None) -> None:
+        issue = {"severity": severity, "kind": kind, "page": page, "detail": detail}
+        if file_path:
+            issue["file"] = file_path
+        issues.append(issue)
+
+    def looks_like_attachment(target: str) -> bool:
+        lowered = target.lower().strip()
+        return any(
+            lowered.endswith(ext)
+            for ext in (
+                ".pdf",
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".gif",
+                ".svg",
+                ".webp",
+                ".xlsx",
+                ".xls",
+                ".pptx",
+                ".ppt",
+                ".docx",
+                ".doc",
+                ".zip",
+                ".csv",
+            )
+        )
+
+    def looks_like_malformed_capture(target: str) -> bool:
+        return "\n" in target or len(target.strip()) > 140
+
+    seen_paths: set[str] = set()
+    for page_id, page_ref in page_refs.items():
+        if page_ref.markdown_path in seen_paths:
+            add_issue("error", "duplicate-markdown-path", page_id, page_ref.markdown_path)
+        seen_paths.add(page_ref.markdown_path)
+
+    for entry in entries:
+        generated_file = paths["wiki_dir"] / "entries" / f"{entry.slug}.md"
+        lint_body = entry.body
+        if generated_file.exists():
+            _, lint_body = split_frontmatter(generated_file.read_text(encoding="utf-8", errors="ignore"))
+        for link in extract_wikilinks(lint_body):
+            target = link["target"]
+            if looks_like_attachment(target) or looks_like_malformed_capture(target):
+                continue
+            matches = link_index.get(normalize_title(target), [])
+            if not matches:
+                severity = "warning" if entry.source_type == "document_tree" else "error"
+                add_issue(severity, "unresolved-link", entry.title, target, str(generated_file))
+            elif len(matches) > 1:
+                add_issue("warning", "ambiguous-link", entry.title, target, str(generated_file))
+        if not entry.excerpt.strip():
+            add_issue("warning", "empty-excerpt", entry.title, "Entry excerpt is empty", str(generated_file))
+
+    for article in articles:
+        generated_file = paths["wiki_dir"] / "articles" / f"{article.slug}.md"
+        lint_body = article.body
+        if generated_file.exists():
+            _, lint_body = split_frontmatter(generated_file.read_text(encoding="utf-8", errors="ignore"))
+        for link in extract_wikilinks(lint_body):
+            target = link["target"]
+            if looks_like_attachment(target) or looks_like_malformed_capture(target):
+                continue
+            matches = link_index.get(normalize_title(target), [])
+            if not matches:
+                add_issue("error", "unresolved-link", article.title, target, str(generated_file))
+            elif len(matches) > 1:
+                add_issue("warning", "ambiguous-link", article.title, target, str(generated_file))
+        if not article.summary.strip():
+            add_issue("warning", "empty-summary", article.title, "Article summary is empty", str(generated_file))
+
+    required_paths = [
+        paths["wiki_dir"] / "_index.md",
+        paths["wiki_dir"] / "_backlinks.json",
+        paths["wiki_dir"] / "_graph.json",
+        paths["wiki_dir"] / "_log.md",
+        paths["wiki_dir"] / "entries" / "_index.md",
+        paths["wiki_dir"] / "articles" / "_index.md",
+        paths["wiki_dir"] / "sources" / "_index.md",
+        paths["site_dir"] / "index.html",
+        paths["site_dir"] / "sources" / "index.html",
+        paths["site_dir"] / "graph" / "index.html",
+    ]
+    for topic in topics:
+        required_paths.extend(
+            [
+                paths["wiki_dir"] / "wikis" / topic.slug / "_index.md",
+                paths["site_dir"] / "wikis" / topic.slug / "index.html",
+            ]
+        )
+    for required_path in required_paths:
+        if not required_path.exists():
+            add_issue("error", "missing-index", str(required_path), "Expected generated file is missing", str(required_path))
+
+    if fix:
+        fix_stats = apply_lint_fixes(issues)
+        rerun = lint_wiki(config, fix=False)
+        rerun["fixes_applied"] = fix_stats
+        return rerun
+
+    return {
+        "entries": len(entries),
+        "articles": len(articles),
+        "topics": len(topics),
+        "issue_count": len(issues),
+        "error_count": sum(1 for issue in issues if issue["severity"] == "error"),
+        "warning_count": sum(1 for issue in issues if issue["severity"] == "warning"),
+        "issues": issues,
     }
 
 
@@ -1132,6 +2129,12 @@ def absorb_entries(config: dict[str, Any]) -> dict[str, Any]:
             body=synthesis["body"],
             tags=sorted(set(synthesis["tags"]))[:10],
             aliases=sorted(set(cluster.aliases + synthesis["aliases"]))[:12],
+            confidence=compute_article_confidence(
+                cluster,
+                synthesis["generated_with"],
+                synthesis.get("generation_error") or generation_error,
+            ),
+            source_count=len(cluster.entries),
             source_entry_ids=[entry.id for entry in cluster.entries],
             source_note_titles=[entry.title for entry in cluster.entries],
             source_paths=[entry.relative_path for entry in cluster.entries],
@@ -1159,7 +2162,13 @@ def build_link_index(entries: list[Entry], articles: list[AbsorbedArticle]) -> t
 
     for entry in entries:
         page_id = f"entry:{entry.id}"
-        page_refs[page_id] = PageRef(page_id=page_id, title=entry.title, url=f"/entries/{entry.slug}.html", kind="note")
+        page_refs[page_id] = PageRef(
+            page_id=page_id,
+            title=entry.title,
+            url=f"/entries/{entry.slug}.html",
+            markdown_path=f"entries/{entry.slug}.md",
+            kind="note",
+        )
         keys = {normalize_title(entry.title), normalize_title(entry.relative_path), normalize_title(Path(entry.relative_path).stem)}
         keys.update(normalize_title(alias) for alias in entry.aliases)
         for key in keys:
@@ -1168,7 +2177,13 @@ def build_link_index(entries: list[Entry], articles: list[AbsorbedArticle]) -> t
 
     for article in articles:
         page_id = f"article:{article.id}"
-        page_refs[page_id] = PageRef(page_id=page_id, title=article.title, url=f"/articles/{article.slug}.html", kind="article")
+        page_refs[page_id] = PageRef(
+            page_id=page_id,
+            title=article.title,
+            url=f"/articles/{article.slug}.html",
+            markdown_path=f"articles/{article.slug}.md",
+            kind="article",
+        )
         keys = {normalize_title(article.title), normalize_title(article.cluster_key)}
         keys.update(normalize_title(alias) for alias in article.aliases)
         for key in keys:
@@ -1187,6 +2202,101 @@ def resolve_explicit_links(body: str, link_index: dict[str, list[str]]) -> list[
         if len(matches) == 1:
             resolved.append(matches[0])
     return resolved
+
+
+def dual_link_markdown(
+    body: str,
+    current_markdown_dir: str,
+    link_index: dict[str, list[str]],
+    page_refs: dict[str, PageRef],
+) -> str:
+    current_dir = Path(current_markdown_dir)
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(1).strip()
+        if "|" in token:
+            target, label = token.split("|", 1)
+        else:
+            target, label = token, token
+        target = target.strip()
+        label = label.strip()
+        matches = link_index.get(normalize_title(target), [])
+        if len(matches) != 1 or matches[0] not in page_refs:
+            return match.group(0)
+        page = page_refs[matches[0]]
+        relative_path = os.path.relpath(page.markdown_path, start=current_dir).replace(os.sep, "/")
+        return f"[[{target}|{label}]] ([{label}]({relative_path}))"
+
+    return WIKILINK_RE.sub(replace, body)
+
+
+def load_topic_wikis(config: dict[str, Any]) -> list[TopicWiki]:
+    return [
+        TopicWiki(
+            slug=str(topic["slug"]),
+            title=str(topic["title"]),
+            description=str(topic.get("description") or ""),
+            tags=[str(tag).lower() for tag in topic.get("tags", [])],
+            folders=[str(value) for value in topic.get("folders", [])],
+            source_names=[str(value).lower() for value in topic.get("source_names", [])],
+            source_types=[str(value).lower() for value in topic.get("source_types", [])],
+        )
+        for topic in config.get("topic_wikis", [])
+    ]
+
+
+def _matches_folder(folder: str, patterns: list[str]) -> bool:
+    return bool(folder) and any(fnmatch(folder, pattern) for pattern in patterns)
+
+
+def topic_has_criteria(topic: TopicWiki) -> bool:
+    return bool(topic.tags or topic.folders or topic.source_names or topic.source_types)
+
+
+def entry_matches_topic(entry: Entry, topic: TopicWiki) -> bool:
+    if not topic_has_criteria(topic):
+        return False
+    entry_tags = {tag.lower() for tag in entry.tags}
+    return any(
+        (
+            bool(topic.tags and entry_tags.intersection(topic.tags)),
+            bool(topic.folders and _matches_folder(entry.folder, topic.folders)),
+            bool(topic.source_names and entry.source_name.lower() in topic.source_names),
+            bool(topic.source_types and entry.source_type.lower() in topic.source_types),
+        )
+    )
+
+
+def article_matches_topic(article: AbsorbedArticle, topic: TopicWiki, entries_by_id: dict[str, Entry]) -> bool:
+    if not topic_has_criteria(topic):
+        return False
+    article_tags = {tag.lower() for tag in article.tags}
+    if topic.tags and article_tags.intersection(topic.tags):
+        return True
+    if topic.folders and _matches_folder(article.cluster_key, topic.folders):
+        return True
+    for entry_id in article.source_entry_ids:
+        entry = entries_by_id.get(entry_id)
+        if entry and entry_matches_topic(entry, topic):
+            return True
+    return False
+
+
+def build_topic_memberships(
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    topics: list[TopicWiki],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    entries_by_id = {entry.id: entry for entry in entries}
+    entry_scopes = {
+        entry.id: [topic.slug for topic in topics if entry_matches_topic(entry, topic)]
+        for entry in entries
+    }
+    article_scopes = {
+        article.id: [topic.slug for topic in topics if article_matches_topic(article, topic, entries_by_id)]
+        for article in articles
+    }
+    return entry_scopes, article_scopes
 
 
 def render_markdown(body: str, link_index: dict[str, list[str]], page_refs: dict[str, PageRef]) -> str:
@@ -1209,87 +2319,323 @@ def render_markdown(body: str, link_index: dict[str, list[str]], page_refs: dict
     )
 
 
+def outgoing_page_refs(body: str, link_index: dict[str, list[str]], page_refs: dict[str, PageRef], current_page_id: str) -> list[PageRef]:
+    refs: list[PageRef] = []
+    seen: set[str] = set()
+    for target_page_id in resolve_explicit_links(body, link_index):
+        if target_page_id == current_page_id or target_page_id in seen or target_page_id not in page_refs:
+            continue
+        seen.add(target_page_id)
+        refs.append(page_refs[target_page_id])
+    return refs
+
+
+def significant_tokens(text: str) -> set[str]:
+    return {
+        token
+        for token in TOKEN_RE.findall(text.lower())
+        if len(token) >= 3 and token not in STOPWORD_TOKENS
+    }
+
+
+def build_related_page_index(
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    config: dict[str, Any] | None = None,
+    semantic_index: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    page_meta: dict[str, dict[str, Any]] = {}
+    token_index: defaultdict[str, set[str]] = defaultdict(set)
+    tag_index: defaultdict[str, set[str]] = defaultdict(set)
+    folder_index: defaultdict[str, set[str]] = defaultdict(set)
+    source_index: defaultdict[str, set[str]] = defaultdict(set)
+
+    for entry in entries:
+        page_id = f"entry:{entry.id}"
+        tokens = significant_tokens(" ".join([entry.title, entry.folder, *entry.aliases, entry.excerpt]))
+        tags = {tag.lower() for tag in entry.tags}
+        folder_key = entry.folder.lower().strip()
+        source_key = entry.source_name.lower().strip()
+        page_meta[page_id] = {
+            "tokens": tokens,
+            "tags": tags,
+            "folder": folder_key,
+            "source": source_key,
+            "kind": "note",
+        }
+        for token in tokens:
+            token_index[token].add(page_id)
+        for tag in tags:
+            tag_index[tag].add(page_id)
+        if folder_key:
+            folder_index[folder_key].add(page_id)
+        if source_key:
+            source_index[source_key].add(page_id)
+
+    for article in articles:
+        page_id = f"article:{article.id}"
+        tokens = significant_tokens(" ".join([article.title, article.cluster_key, *article.aliases, article.summary]))
+        tags = {tag.lower() for tag in article.tags}
+        folder_key = article.cluster_key.lower().strip()
+        source_key = article.generated_with.lower().strip()
+        page_meta[page_id] = {
+            "tokens": tokens,
+            "tags": tags,
+            "folder": folder_key,
+            "source": source_key,
+            "kind": "article",
+        }
+        for token in tokens:
+            token_index[token].add(page_id)
+        for tag in tags:
+            tag_index[tag].add(page_id)
+        if folder_key:
+            folder_index[folder_key].add(page_id)
+        if source_key:
+            source_index[source_key].add(page_id)
+
+    related: dict[str, list[str]] = {}
+    for page_id, meta in page_meta.items():
+        candidates: set[str] = set()
+        for token in meta["tokens"]:
+            candidates.update(token_index[token])
+        for tag in meta["tags"]:
+            candidates.update(tag_index[tag])
+        if meta["folder"]:
+            candidates.update(folder_index[meta["folder"]])
+        if meta["source"]:
+            candidates.update(source_index[meta["source"]])
+        candidates.discard(page_id)
+
+        scored: list[tuple[int, str]] = []
+        for candidate_id in candidates:
+            candidate = page_meta[candidate_id]
+            shared_tags = len(meta["tags"].intersection(candidate["tags"]))
+            shared_tokens = len(meta["tokens"].intersection(candidate["tokens"]))
+            score = shared_tags * 6 + shared_tokens * 2
+            if meta["folder"] and meta["folder"] == candidate["folder"]:
+                score += 3
+            if meta["source"] and meta["source"] == candidate["source"]:
+                score += 1
+            if meta["kind"] != candidate["kind"]:
+                score += 1
+            if score >= 6:
+                scored.append((score, candidate_id))
+
+        if semantic_index and semantic_index.get("items"):
+            min_similarity = float((config or {}).get("semantic", {}).get("min_similarity", 0.3))
+            vectors = {
+                item["page_id"]: item.get("vector") or []
+                for item in semantic_index.get("items", [])
+                if item.get("page_id") in page_meta
+            }
+            source_vector = vectors.get(page_id)
+            if source_vector:
+                for candidate_id, candidate_vector in vectors.items():
+                    if candidate_id == page_id or not candidate_vector:
+                        continue
+                    similarity = cosine_similarity(source_vector, candidate_vector)
+                    if similarity < min_similarity:
+                        continue
+                    bonus = max(1, int(round(similarity * 20)))
+                    scored.append((bonus, candidate_id))
+
+        best_scores: dict[str, int] = {}
+        for score, candidate_id in scored:
+            best_scores[candidate_id] = max(score, best_scores.get(candidate_id, 0))
+        ordered = sorted(best_scores.items(), key=lambda item: (-item[1], item[0]))
+        limit = int((config or {}).get("semantic", {}).get("max_related_neighbors", 6))
+        related[page_id] = [candidate_id for candidate_id, _ in ordered[:limit]]
+    return related
+
+
+def graph_payload(
+    entries: list[Entry],
+    articles: list[AbsorbedArticle],
+    backlinks: dict[str, list[str]],
+    page_refs: dict[str, PageRef],
+    note_to_articles: dict[str, list[AbsorbedArticle]],
+    related_pages: dict[str, list[str]],
+) -> dict[str, Any]:
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    degree: Counter[str] = Counter()
+    entries_by_id = {entry.id: entry for entry in entries}
+
+    for page_id, page in page_refs.items():
+        node_meta = {"kind": page.kind}
+        if page_id.startswith("entry:"):
+            entry = entries_by_id.get(page_id.split(":", 1)[1])
+            if entry:
+                node_meta.update(
+                    {
+                        "tags": entry.tags,
+                        "meta": entry.folder or entry.source_name,
+                        "date": entry.date,
+                    }
+                )
+        nodes.append(
+            {
+                "id": page_id,
+                "title": page.title,
+                "url": page.url,
+                **node_meta,
+            }
+        )
+
+    seen_edges: set[tuple[str, str, str]] = set()
+    for target_page_id, source_ids in backlinks.items():
+        for source_id in source_ids:
+            if source_id not in page_refs or target_page_id not in page_refs:
+                continue
+            edge = (source_id, target_page_id, "link")
+            if edge in seen_edges:
+                continue
+            seen_edges.add(edge)
+            degree[source_id] += 1
+            degree[target_page_id] += 1
+            edges.append({"source": source_id, "target": target_page_id, "type": "link"})
+
+    for entry_id, articles_for_note in note_to_articles.items():
+        source_page_id = f"entry:{entry_id}"
+        for article in articles_for_note:
+            target_page_id = f"article:{article.id}"
+            edge = (source_page_id, target_page_id, "absorbed")
+            if source_page_id not in page_refs or target_page_id not in page_refs or edge in seen_edges:
+                continue
+            seen_edges.add(edge)
+            degree[source_page_id] += 1
+            degree[target_page_id] += 1
+            edges.append({"source": source_page_id, "target": target_page_id, "type": "absorbed"})
+
+    for source_id, target_ids in related_pages.items():
+        for target_id in target_ids[:3]:
+            if source_id not in page_refs or target_id not in page_refs:
+                continue
+            ordered_source, ordered_target = sorted([source_id, target_id])
+            edge = (ordered_source, ordered_target, "related")
+            if edge in seen_edges:
+                continue
+            seen_edges.add(edge)
+            degree[source_id] += 1
+            degree[target_id] += 1
+            edges.append({"source": source_id, "target": target_id, "type": "related"})
+
+    for node in nodes:
+        node["degree"] = degree.get(node["id"], 0)
+
+    hubs = sorted(nodes, key=lambda item: (-item["degree"], item["title"].lower()))[:20]
+    orphans = sorted((node for node in nodes if node["degree"] == 0), key=lambda item: item["title"].lower())[:50]
+    return {"nodes": nodes, "edges": edges, "hubs": hubs, "orphans": orphans}
+
+
 def html_shell(title: str, body: str, *, search_path: str = "/search-index.json") -> str:
     css = """
-    :root { color-scheme: light; --bg: #f4f1ea; --panel: rgba(255, 252, 247, 0.92); --panel-strong: #fffdfa; --ink: #1c1917; --muted: #6a655f; --line: rgba(119, 102, 80, 0.16); --accent: #b2452d; --accent-deep: #7d2e1c; --accent-soft: #f6e1d8; --shadow: 0 18px 50px rgba(54, 36, 19, 0.08); --blue: #1d4f80; --blue-soft: #dde9f7; }
+    @import url('https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&family=Space+Grotesk:wght@400;500;700&display=swap');
+    :root { color-scheme: light; --surface: #fcf8f9; --surface-low: #f6f3f4; --surface-high: #e5e2e3; --panel: #fbf7f8; --ink: #1b1b1c; --muted: #62656d; --line: #c5c6cd; --line-strong: #8f939e; --navy: #051125; --navy-2: #1b263b; --rust: #944925; --brass: #f7bd48; --shadow: none; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif; background:
-      radial-gradient(circle at top left, rgba(255,239,214,0.9), transparent 30%),
-      radial-gradient(circle at top right, rgba(219,233,247,0.85), transparent 32%),
-      linear-gradient(180deg, #fbf8f2 0%, var(--bg) 100%);
-      color: var(--ink); }
-    a { color: var(--accent); }
-    .shell { width: min(1220px, calc(100vw - 34px)); margin: 0 auto; padding: 28px 0 64px; }
-    .topbar { display: flex; gap: 20px; align-items: center; justify-content: space-between; margin-bottom: 24px; }
-    .brand { text-decoration: none; color: var(--ink); }
-    .brand h1 { margin: 0; font-size: 1.7rem; letter-spacing: -0.03em; }
-    .brand p { margin: 5px 0 0; color: var(--muted); font-size: 0.95rem; max-width: 48ch; }
-    .top-actions { display: grid; gap: 10px; justify-items: end; }
-    .nav { display: flex; flex-wrap: wrap; gap: 10px; }
-    .nav a { text-decoration: none; color: var(--ink); font-size: 0.92rem; padding: 8px 12px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,0.68); }
-    .nav a:hover { border-color: rgba(125,46,28,0.28); background: rgba(255,255,255,0.96); }
-    .search { width: min(440px, 100%); padding: 13px 15px; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,0.88); box-shadow: inset 0 1px 0 rgba(255,255,255,0.8); }
-    .grid { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 24px; }
-    .wide-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(280px, 0.8fr); gap: 24px; }
-    .card { background: var(--panel); backdrop-filter: blur(10px); border: 1px solid var(--line); border-radius: 22px; box-shadow: var(--shadow); padding: 24px; }
-    .hero { position: relative; overflow: hidden; }
-    .hero::after { content: ""; position: absolute; inset: auto -10% -30% auto; width: 260px; height: 260px; border-radius: 50%; background: radial-gradient(circle, rgba(178,69,45,0.14), transparent 68%); pointer-events: none; }
-    .meta, .meta a { color: var(--muted); font-size: 0.95rem; }
+    html { background: var(--surface-low); }
+    body { margin: 0; color: var(--ink); background:
+      linear-gradient(to right, rgba(197,198,205,0.22) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(197,198,205,0.16) 1px, transparent 1px),
+      linear-gradient(180deg, var(--surface) 0%, var(--surface-low) 100%);
+      background-size: 32px 32px, 32px 32px, 100% 100%;
+      font-family: "Newsreader", Georgia, serif; }
+    body::before { content: ""; position: fixed; inset: 0; pointer-events: none; background:
+      linear-gradient(90deg, transparent 0 calc(100% - 1px), rgba(197,198,205,0.22) calc(100% - 1px)),
+      linear-gradient(180deg, transparent 0 calc(100% - 1px), rgba(197,198,205,0.18) calc(100% - 1px)); opacity: 0.5; }
+    a { color: var(--rust); }
+    p, li { line-height: 1.6; }
+    .shell { width: min(1320px, calc(100vw - 36px)); margin: 0 auto; padding: 20px 0 56px; }
+    .topbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(360px, 460px); gap: 18px; align-items: start; margin-bottom: 20px; border: 1px solid var(--line); background: rgba(252,248,249,0.94); }
+    .brand { text-decoration: none; color: var(--ink); display: block; padding: 22px 22px 18px; border-right: 1px solid var(--line); position: relative; }
+    .brand::before { content: "STRATEGIC MAP"; display: inline-block; margin-bottom: 14px; padding: 4px 8px; border: 1px solid var(--line); font: 600 11px/1 "Space Grotesk", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; color: var(--navy); background: var(--surface-low); }
+    .brand h1 { margin: 0; font-size: clamp(1.8rem, 3vw, 2.8rem); line-height: 0.95; letter-spacing: -0.03em; }
+    .brand p { margin: 10px 0 0; max-width: 52ch; color: var(--muted); font-size: 0.98rem; }
+    .top-actions { display: grid; gap: 0; min-width: 0; }
+    .nav { display: flex; flex-wrap: wrap; gap: 0; border-bottom: 1px solid var(--line); }
+    .nav a { text-decoration: none; color: var(--muted); font: 600 0.78rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.1em; text-transform: uppercase; padding: 16px 14px 14px; border-left: 1px solid var(--line); background: var(--surface-low); }
+    .nav a:first-child { border-left: 0; }
+    .nav a:hover { color: var(--ink); background: #ffffff; }
+    .search { width: 100%; padding: 16px 18px; border: 0; border-bottom: 1px solid var(--line); background: transparent; font: 500 0.94rem/1.2 "Space Grotesk", sans-serif; color: var(--ink); }
+    .search::placeholder { color: #7e828c; text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.76rem; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 18px; }
+    .wide-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(320px, 0.75fr); gap: 18px; }
+    .card { position: relative; background: rgba(251,247,248,0.96); border: 1px solid var(--line); padding: 20px; box-shadow: none; border-radius: 0; overflow: hidden; }
+    .card::before { content: ""; position: absolute; inset: 0 auto auto 0; width: 100%; height: 36px; border-bottom: 1px solid rgba(197,198,205,0.55); background: linear-gradient(180deg, rgba(229,226,227,0.68), rgba(246,243,244,0)); pointer-events: none; }
+    .card > * { position: relative; }
+    .hero { min-height: 220px; background:
+      linear-gradient(135deg, rgba(5,17,37,0.03), transparent 55%),
+      linear-gradient(180deg, rgba(247,189,72,0.08), transparent 38%),
+      rgba(251,247,248,0.98); }
+    .hero::after { content: ""; position: absolute; right: -1px; top: -1px; width: 120px; height: 120px; border-left: 1px solid rgba(197,198,205,0.42); border-bottom: 1px solid rgba(197,198,205,0.42); background:
+      linear-gradient(135deg, rgba(148,73,37,0.1), transparent 60%); }
+    .meta, .meta a { color: var(--muted); font: 500 0.78rem/1.45 "Space Grotesk", sans-serif; letter-spacing: 0.06em; text-transform: uppercase; }
     .chip-list { display: flex; flex-wrap: wrap; gap: 8px; }
-    .chip { display: inline-flex; align-items: center; border-radius: 999px; padding: 6px 10px; background: var(--accent-soft); color: var(--accent); text-decoration: none; font-size: 0.9rem; border: 1px solid rgba(178,69,45,0.1); }
-    .list { display: grid; gap: 12px; }
+    .chip { display: inline-flex; align-items: center; padding: 6px 9px; border: 1px solid var(--line); background: var(--surface-low); color: var(--navy); text-decoration: none; font: 500 0.76rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.08em; text-transform: uppercase; }
+    .list { display: grid; gap: 10px; }
     .list a { text-decoration: none; }
-    .entry-link { display: block; padding: 14px; border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,0.92); color: var(--ink); transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease; }
-    .entry-link:hover { transform: translateY(-1px); border-color: rgba(29,79,128,0.24); box-shadow: 0 10px 26px rgba(29,79,128,0.08); }
-    .entry-link strong { display: block; margin-bottom: 4px; }
+    .entry-link { display: block; padding: 14px; border: 1px solid var(--line); background: #fffdfd; color: var(--ink); transition: background 120ms ease, border-color 120ms ease; border-radius: 0; }
+    .entry-link:hover { background: var(--surface-low); border-color: var(--navy-2); }
+    .entry-link strong { display: block; margin-bottom: 5px; font-size: 1rem; }
     .muted { color: var(--muted); }
-    .kicker { display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--blue); background: var(--blue-soft); padding: 8px 12px; border-radius: 999px; border: 1px solid rgba(29,79,128,0.08); }
-    .stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    .stat { padding: 14px; border-radius: 16px; background: rgba(255,255,255,0.74); border: 1px solid var(--line); }
-    .stat strong { display: block; font-size: 1.3rem; margin-bottom: 4px; }
-    h1, h2, h3 { line-height: 1.1; }
-    h1 { letter-spacing: -0.03em; }
-    pre { overflow: auto; padding: 14px; border-radius: 14px; background: #201b16; color: #f7f0e8; }
+    .kicker { display: inline-flex; align-items: center; gap: 10px; padding: 5px 8px; border: 1px solid var(--line); background: var(--surface-low); color: var(--navy); font: 700 0.72rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; }
+    .stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .stat { padding: 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
+    .stat strong { display: block; margin-bottom: 4px; font-size: 1.5rem; line-height: 1; }
+    h1, h2, h3 { line-height: 1.02; margin-top: 0; }
+    h1 { letter-spacing: -0.035em; font-size: clamp(2rem, 3.1vw, 3.6rem); margin-bottom: 12px; }
+    h2 { font-size: clamp(1.25rem, 1.6vw, 1.7rem); margin-bottom: 10px; }
+    h3 { font-size: 1.05rem; margin-bottom: 8px; }
+    hr { border: 0; border-top: 1px solid var(--line); }
+    pre { overflow: auto; padding: 14px; border: 1px solid var(--line); background: var(--navy); color: #f6f3f4; border-radius: 0; }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .search-results { margin-top: 12px; display: grid; gap: 10px; }
+    .search-results { margin-top: 0; display: grid; gap: 0; border-left: 1px solid var(--line); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
     .search-results.hidden { display: none; }
-    .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
-    .eyebrow { font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--blue); }
-    .content-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
-    .mini-card { padding: 16px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.82); }
-    .mini-card strong { display: block; margin-bottom: 4px; }
-    .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
-    .data-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
-    .metric-card { padding: 16px; border-radius: 18px; border: 1px solid var(--line); background: linear-gradient(180deg, rgba(255,255,255,0.96), rgba(255,248,242,0.85)); }
-    .metric-card strong { display: block; font-size: 1.45rem; margin-bottom: 5px; }
-    .bar-list { display: grid; gap: 12px; }
-    .bar-row { display: grid; gap: 10px; grid-template-columns: minmax(120px, 1.1fr) minmax(0, 3fr) auto; align-items: center; }
-    .bar-label { font-size: 0.94rem; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .bar-track { position: relative; height: 10px; border-radius: 999px; background: rgba(221,233,247,0.65); overflow: hidden; border: 1px solid rgba(29,79,128,0.08); }
-    .bar-fill { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: linear-gradient(90deg, var(--accent), #de866f); }
-    .bar-value { font-size: 0.88rem; color: var(--muted); }
-    .timeline-list { display: grid; gap: 10px; }
-    .timeline-item { display: flex; justify-content: space-between; gap: 14px; padding: 12px 14px; border-radius: 16px; border: 1px solid var(--line); background: rgba(255,255,255,0.82); }
-    .callout { padding: 16px 18px; border-radius: 18px; border: 1px solid rgba(29,79,128,0.14); background: linear-gradient(180deg, rgba(221,233,247,0.56), rgba(255,255,255,0.84)); }
-    .filter-bar { display: grid; gap: 12px; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); margin-bottom: 18px; }
-    .filter-input, .filter-select { width: 100%; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: rgba(255,255,255,0.92); font: inherit; color: var(--ink); }
-    .results-grid { display: grid; gap: 12px; }
+    .section-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+    .eyebrow { font: 700 0.72rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.14em; text-transform: uppercase; color: var(--navy); }
+    .content-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .mini-card { padding: 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
+    .mini-card strong { display: block; margin-bottom: 5px; }
+    .hero-actions, .button-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    .data-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+    .metric-card { padding: 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; position: relative; }
+    .metric-card::after { content: ""; position: absolute; top: -1px; right: -1px; width: 24px; height: 24px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); background: rgba(247,189,72,0.18); }
+    .metric-card strong { display: block; font-size: 1.6rem; margin-bottom: 6px; line-height: 1; }
+    .bar-list { display: grid; gap: 10px; }
+    .bar-row { display: grid; gap: 10px; grid-template-columns: minmax(140px, 1.1fr) minmax(0, 3fr) auto; align-items: center; }
+    .bar-label { font: 500 0.82rem/1.25 "Space Grotesk", sans-serif; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; letter-spacing: 0.06em; }
+    .bar-track { position: relative; height: 12px; background: var(--surface-high); overflow: hidden; border: 1px solid var(--line); border-radius: 0; }
+    .bar-fill { position: absolute; inset: 0 auto 0 0; background: linear-gradient(90deg, var(--navy), var(--rust)); }
+    .bar-value { font: 700 0.78rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.08em; color: var(--muted); }
+    .timeline-list { display: grid; gap: 8px; }
+    .timeline-item { display: flex; justify-content: space-between; gap: 14px; padding: 12px 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
+    .callout { padding: 16px 18px; border: 1px solid var(--line-strong); background:
+      linear-gradient(180deg, rgba(247,189,72,0.12), rgba(251,247,248,0.96)); border-radius: 0; }
+    .filter-bar { display: grid; gap: 10px; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); margin-bottom: 16px; }
+    .filter-input, .filter-select, .chat-input { width: 100%; padding: 14px 12px; border: 1px solid var(--line); border-radius: 0; background: #fffdfd; font: 500 0.94rem/1.35 "Space Grotesk", sans-serif; color: var(--ink); }
+    .chat-input { min-height: 132px; resize: vertical; }
+    .results-grid { display: grid; gap: 10px; }
     .result-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-    .pill { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 5px 10px; background: rgba(221,233,247,0.48); color: var(--blue); font-size: 0.84rem; border: 1px solid rgba(29,79,128,0.08); }
-    .bookmark-highlight { background: linear-gradient(180deg, rgba(255,255,255,0.96), rgba(246,225,216,0.54)); }
-    .split-panels { display: grid; gap: 24px; grid-template-columns: minmax(0, 1.2fr) minmax(280px, 0.8fr); }
-    .empty-state { padding: 20px; border-radius: 18px; border: 1px dashed var(--line); background: rgba(255,255,255,0.76); color: var(--muted); }
-    .chat-shell { display: grid; gap: 18px; }
-    .chat-form { display: grid; gap: 12px; }
-    .chat-input { width: 100%; min-height: 132px; padding: 16px 18px; border-radius: 18px; border: 1px solid var(--line); background: rgba(255,255,255,0.92); font: inherit; color: var(--ink); resize: vertical; }
-    .button-row { display: flex; gap: 10px; flex-wrap: wrap; }
-    .button { border: 0; border-radius: 999px; padding: 11px 16px; background: linear-gradient(135deg, var(--accent), var(--accent-deep)); color: #fff8f4; font: inherit; cursor: pointer; box-shadow: 0 12px 24px rgba(125,46,28,0.18); }
-    .button.secondary { background: rgba(255,255,255,0.84); color: var(--ink); border: 1px solid var(--line); box-shadow: none; }
-    .answer-panel { white-space: pre-wrap; line-height: 1.55; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; background: var(--surface-low); color: var(--navy); font: 600 0.72rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.08em; text-transform: uppercase; border: 1px solid var(--line); border-radius: 0; }
+    .bookmark-highlight { background:
+      linear-gradient(180deg, rgba(148,73,37,0.05), rgba(255,253,253,1)); }
+    .split-panels { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 0.8fr); }
+    .empty-state { padding: 18px; border: 1px dashed var(--line-strong); background: rgba(255,253,253,0.86); color: var(--muted); border-radius: 0; font: 500 0.92rem/1.45 "Space Grotesk", sans-serif; }
+    .chat-shell { display: grid; gap: 16px; }
+    .button { border: 1px solid var(--navy); padding: 12px 14px; background: var(--navy); color: #f6f3f4; font: 700 0.78rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; cursor: pointer; border-radius: 0; }
+    .button.secondary { background: transparent; color: var(--ink); border: 1px solid var(--line-strong); }
+    .answer-panel { white-space: pre-wrap; line-height: 1.6; }
     .source-grid { display: grid; gap: 10px; }
     .starter-list { display: grid; gap: 10px; }
-    .starter { padding: 12px 14px; border-radius: 16px; border: 1px dashed rgba(29,79,128,0.22); background: rgba(221,233,247,0.35); cursor: pointer; text-align: left; font: inherit; color: var(--ink); }
-    @media (max-width: 900px) { .grid, .wide-grid, .split-panels, .filter-bar { grid-template-columns: 1fr; } .topbar { flex-direction: column; align-items: stretch; } .top-actions { justify-items: stretch; } .nav { justify-content: flex-start; } .stat-grid { grid-template-columns: 1fr; } }
+    .starter { padding: 12px 14px; border: 1px dashed var(--line-strong); background: var(--surface-low); cursor: pointer; text-align: left; font: 500 0.9rem/1.4 "Space Grotesk", sans-serif; color: var(--ink); border-radius: 0; }
+    .key-value-list { display: grid; gap: 8px; }
+    .key-value { display: flex; justify-content: space-between; gap: 18px; padding: 12px 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .topbar .search-results .entry-link { border-left: 0; border-right: 0; }
+    article.card h1 + .muted { font-size: 1.05rem; max-width: 58ch; }
+    @media (max-width: 980px) { .topbar, .grid, .wide-grid, .split-panels, .filter-bar { grid-template-columns: 1fr; } .brand { border-right: 0; border-bottom: 1px solid var(--line); } .nav { border-top: 1px solid var(--line); } .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 720px) { .shell { width: min(100vw - 20px, 1320px); } .stat-grid { grid-template-columns: 1fr; } .nav a { flex: 1 1 auto; text-align: center; } h1 { font-size: 2.1rem; } }
     """
     script = f"""
     <script>
@@ -1305,7 +2651,7 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
     function rank(items, query) {{
       const terms = query.toLowerCase().match(/[a-z0-9]+/g) || [];
       return items.map((item) => {{
-        const hay = `${{item.title}} ${{(item.tags || []).join(' ')}} ${{item.meta || ''}} ${{item.excerpt || ''}}`.toLowerCase();
+        const hay = `${{item.title}} ${{(item.tags || []).join(' ')}} ${{(item.aliases || []).join(' ')}} ${{item.meta || ''}} ${{item.excerpt || ''}}`.toLowerCase();
         let score = 0;
         for (const term of terms) {{
           if (item.title.toLowerCase().includes(term)) score += 5;
@@ -1350,13 +2696,15 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
     <div class="topbar">
       <a class="brand" href="/index.html">
         <h1>Personal Wiki</h1>
-        <p>Compiled from Obsidian, session-captured Notion snapshots, and absorbed concept articles</p>
+        <p>Compiled research archive from notes, imported documents, bookmarks, and absorbed concept briefings.</p>
       </a>
       <div class="top-actions">
         <div class="nav">
           <a href="/index.html">Home</a>
           <a href="/browse/index.html">Browse</a>
           <a href="/bookmarks/index.html">Bookmarks</a>
+          <a href="/sources/index.html">Sources</a>
+          <a href="/graph/index.html">Graph</a>
           <a href="/chat/index.html">Ask</a>
           <a href="/articles/index.html">Articles</a>
         </div>
@@ -1375,8 +2723,13 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
 def build_site(config: dict[str, Any]) -> dict[str, int]:
     entries = load_raw_entries(config)
     articles = load_absorbed_articles(config)
+    topic_wikis = load_topic_wikis(config)
     link_index, page_refs = build_link_index(entries, articles)
     entries_by_id = {entry.id: entry for entry in entries}
+    entry_scopes, article_scopes = build_topic_memberships(entries, articles, topic_wikis)
+    semantic_index = build_semantic_index(config, entries, articles, entry_scopes, article_scopes)
+    related_pages = build_related_page_index(entries, articles, config=config, semantic_index=semantic_index)
+    add_log = load_add_log(config, limit=80)
 
     note_to_articles: defaultdict[str, list[AbsorbedArticle]] = defaultdict(list)
     for article in articles:
@@ -1406,20 +2759,30 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     site_browse = site_dir / "browse"
     site_bookmarks = site_dir / "bookmarks"
     site_bookmark_insights = site_bookmarks / "insights"
+    site_sources = site_dir / "sources"
+    site_graph = site_dir / "graph"
     site_topics = site_dir / "topics"
+    site_wikis = site_dir / "wikis"
     site_chat = site_dir / "chat"
     wiki_entries = wiki_dir / "entries"
     wiki_articles = wiki_dir / "articles"
+    wiki_sources = wiki_dir / "sources"
+    wiki_wikis = wiki_dir / "wikis"
     for directory in (
         site_entries,
         site_articles,
         site_browse,
         site_bookmarks,
         site_bookmark_insights,
+        site_sources,
+        site_graph,
         site_topics,
+        site_wikis,
         site_chat,
         wiki_entries,
         wiki_articles,
+        wiki_sources,
+        wiki_wikis,
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -1442,17 +2805,39 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             for label, count in top_rows
         )
 
+    def render_ref_cards(refs: list[PageRef], empty_text: str) -> str:
+        if not refs:
+            return f"<div class='entry-link'>{escape(empty_text)}</div>"
+        return "".join(
+            f'<a class="entry-link" href="{ref.url}"><strong>{escape(ref.title)}</strong><span class="muted">{escape(ref.kind)}</span></a>'
+            for ref in refs
+        )
+
+    def merged_linked_refs(current_page_id: str, body: str) -> list[PageRef]:
+        explicit = outgoing_page_refs(body, link_index, page_refs, current_page_id)
+        merged: list[PageRef] = []
+        seen = {ref.page_id for ref in explicit}
+        merged.extend(explicit)
+        for related_id in related_pages.get(current_page_id, []):
+            if related_id == current_page_id or related_id in seen or related_id not in page_refs:
+                continue
+            merged.append(page_refs[related_id])
+            seen.add(related_id)
+        return merged[:8]
+
     for entry in entries:
         body_html = render_markdown(entry.body, link_index, page_refs)
         article_refs = sorted(note_to_articles.get(entry.id, []), key=lambda item: item.title.lower())
+        linked_refs = merged_linked_refs(f"entry:{entry.id}", entry.body)
         backlinks_html = ""
         linked_backrefs = sorted(set(backlinks.get(f"entry:{entry.id}", [])))
         if linked_backrefs:
-            items = "".join(
-                f'<a class="entry-link" href="{page_refs[page_id].url}"><strong>{escape(page_refs[page_id].title)}</strong><span class="muted">{escape(page_refs[page_id].kind)}</span></a>'
+            refs = [
+                page_refs[page_id]
                 for page_id in linked_backrefs
                 if page_id in page_refs and page_id != f"entry:{entry.id}"
-            )
+            ]
+            items = render_ref_cards(refs, "No backlinks.")
             if items:
                 backlinks_html = f"<div class='card'><h2>Backlinks</h2><div class='list'>{items}</div></div>"
 
@@ -1463,6 +2848,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
                 for article in article_refs
             )
             absorbed_html = f"<div class='card'><h2>Absorbed Into</h2><div class='list'>{items}</div></div>"
+        linked_docs_html = f"<div class='card'><h2>Linked Docs</h2><div class='list'>{render_ref_cards(linked_refs, 'No linked documents yet.')}</div></div>"
 
         tag_html = "".join(
             f'<a class="chip" href="/topics/{slugify(tag)}.html">#{escape(tag)}</a>' for tag in entry.tags
@@ -1486,8 +2872,10 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             <div class="card">
               <h2>Source</h2>
               <p class="meta">{escape(entry.source_path)}</p>
+              <p class="meta">Relative path: <span class="mono">{escape(entry.relative_path)}</span></p>
               <p class="meta">Entry ID: <code>{entry.id[:12]}</code></p>
             </div>
+            {linked_docs_html}
             {absorbed_html}
             {backlinks_html}
           </aside>
@@ -1503,16 +2891,21 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
                 "slug": entry.slug,
                 "kind": "note",
                 "source_name": entry.source_name,
+                "source_type": entry.source_type,
                 "relative_path": entry.relative_path,
                 "tags": entry.tags,
+                "aliases": entry.aliases,
                 "date": entry.date,
+                "topic_scopes": entry_scopes.get(entry.id, []),
+                "linked_docs": [ref.title for ref in linked_refs],
                 "absorbed_into": [article.title for article in article_refs],
                 "backlinks": [page_refs[page_id].title for page_id in linked_backrefs if page_id in page_refs],
             },
             sort_keys=False,
             allow_unicode=True,
         )
-        (wiki_entries / f"{entry.slug}.md").write_text(f"---\n{wiki_text}---\n\n{entry.body}\n")
+        dual_body = dual_link_markdown(entry.body, "entries", link_index, page_refs)
+        (wiki_entries / f"{entry.slug}.md").write_text(f"---\n{wiki_text}---\n\n{dual_body}\n")
         note_meta = entry.folder or entry.source_name
         note_item = {
             "title": entry.title,
@@ -1525,6 +2918,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             "source_type": entry.source_type,
             "folder": entry.folder,
             "date": entry.date,
+            "aliases": entry.aliases,
         }
         if entry.source_type == "fieldtheory_jsonl":
             note_item.update(
@@ -1540,11 +2934,13 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
                 }
             )
         search_items.append(note_item)
+        note_item["scopes"] = entry_scopes.get(entry.id, [])
         for tag in entry.tags:
             tag_map[tag].append(note_item)
 
     for article in articles:
         body_html = render_markdown(article.body, link_index, page_refs)
+        linked_refs = merged_linked_refs(f"article:{article.id}", article.body)
         source_note_cards = "".join(
             f'<a class="entry-link" href="/entries/{entries_by_id[entry_id].slug}.html"><strong>{escape(entries_by_id[entry_id].title)}</strong><span class="muted">source note</span></a>'
             for entry_id in article.source_entry_ids
@@ -1562,7 +2958,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         page_body = f"""
         <div class="grid">
           <article class="card">
-            <p class="meta">{escape(article.cluster_type)} · {escape(article.generated_with)}</p>
+            <p class="meta">{escape(article.cluster_type)} · {escape(article.generated_with)} · {escape(article.confidence)} confidence</p>
             <h1>{escape(article.title)}</h1>
             <p class="muted">{escape(article.summary)}</p>
             <div class="chip-list">{tag_html}</div>
@@ -1573,11 +2969,17 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             <div class="card">
               <h2>Cluster</h2>
               <p class="meta">{escape(article.cluster_type)}: {escape(article.cluster_key)}</p>
+              <p class="meta">Source notes: <code>{article.source_count}</code></p>
+              <p class="meta">Confidence: <code>{escape(article.confidence)}</code></p>
               <p class="meta">Generated with: <code>{escape(article.generated_with)}</code></p>
             </div>
             <div class="card">
               <h2>Source Notes</h2>
               <div class="list">{source_note_cards or "<div class='entry-link'>No source notes.</div>"}</div>
+            </div>
+            <div class="card">
+              <h2>Linked Docs</h2>
+              <div class="list">{render_ref_cards(linked_refs, "No linked documents yet.")}</div>
             </div>
             <div class="card">
               <h2>Backlinks</h2>
@@ -1598,18 +3000,24 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
                 "cluster_type": article.cluster_type,
                 "cluster_key": article.cluster_key,
                 "tags": article.tags,
+                "aliases": article.aliases,
+                "confidence": article.confidence,
+                "source_count": article.source_count,
                 "generated_with": article.generated_with,
+                "topic_scopes": article_scopes.get(article.id, []),
+                "linked_docs": [ref.title for ref in linked_refs],
                 "source_note_titles": article.source_note_titles,
                 "backlinks": [page_refs[page_id].title for page_id in backlink_ids if page_id in page_refs],
             },
             sort_keys=False,
             allow_unicode=True,
         )
-        (wiki_articles / f"{article.slug}.md").write_text(f"---\n{wiki_text}---\n\n{article.body}\n")
+        dual_body = dual_link_markdown(article.body, "articles", link_index, page_refs)
+        (wiki_articles / f"{article.slug}.md").write_text(f"---\n{wiki_text}---\n\n{dual_body}\n")
         article_item = {
             "title": article.title,
             "url": f"/articles/{article.slug}.html",
-            "meta": f"{article.cluster_type}: {article.cluster_key}",
+            "meta": f"{article.cluster_type}: {article.cluster_key} · {article.confidence} confidence",
             "kind": "article",
             "tags": article.tags,
             "excerpt": article.summary,
@@ -1617,8 +3025,10 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             "source_type": "article",
             "folder": article.cluster_key,
             "date": None,
+            "aliases": article.aliases,
         }
         search_items.append(article_item)
+        article_item["scopes"] = article_scopes.get(article.id, [])
         for tag in article.tags:
             tag_map[tag].append(article_item)
 
@@ -1648,6 +3058,31 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         )
         topic_cards.append(
             f'<a class="chip" href="/topics/{slug}.html">#{escape(tag)} <span class="muted">&nbsp;({len(items)})</span></a>'
+        )
+
+    topic_scope_cards = []
+    topic_scope_summaries: list[dict[str, Any]] = []
+    for topic in topic_wikis:
+        scoped_entries = [entry for entry in entries if topic.slug in entry_scopes.get(entry.id, [])]
+        scoped_articles = [article for article in articles if topic.slug in article_scopes.get(article.id, [])]
+        if not scoped_entries and not scoped_articles:
+            continue
+        summary = {
+            "slug": topic.slug,
+            "title": topic.title,
+            "description": topic.description or f"Filtered projection for {topic.title}.",
+            "entries": len(scoped_entries),
+            "articles": len(scoped_articles),
+        }
+        topic_scope_summaries.append(summary)
+        topic_scope_cards.append(
+            f"""
+            <a class="entry-link" href="/wikis/{topic.slug}/index.html">
+              <strong>{escape(topic.title)}</strong>
+              <span class="muted">{summary["entries"]} note(s) · {summary["articles"]} article(s)</span>
+              <div>{escape(summary["description"])}</div>
+            </a>
+            """
         )
 
     article_cards = "".join(
@@ -1718,6 +3153,30 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         f'<a class="entry-link bookmark-highlight" href="/entries/{entry.slug}.html"><strong>{escape(entry.title)}</strong><span class="muted">{escape(bookmark_author_label(entry))} · {escape(entry.folder or entry.source_name)}</span><div>{escape(entry.excerpt)}</div></a>'
         for entry in sorted(bookmark_entries, key=lambda item: item.date or "", reverse=True)[:18]
     ) or "<div class='entry-link'>No X bookmarks ingested yet.</div>"
+    document_entries = [entry for entry in entries if entry.source_type == "document_tree"]
+    document_ext_counts = Counter(str(entry.frontmatter.get("file_extension") or "unknown") for entry in document_entries)
+    recent_document_cards = "".join(
+        f'<a class="entry-link" href="/entries/{entry.slug}.html"><strong>{escape(entry.title)}</strong><span class="muted">{escape(entry.relative_path)} · {escape((entry.date or "")[:19])}</span><div>{escape(entry.excerpt)}</div></a>'
+        for entry in sorted(document_entries, key=lambda item: item.date or "", reverse=True)[:18]
+    ) or "<div class='entry-link'>No imported documents yet.</div>"
+    recent_import_cards = "".join(
+        f'<div class="entry-link"><strong>{escape(str(item.get("title") or Path(str(item.get("saved_path") or "")).stem))}</strong><span class="muted">{escape(str(item.get("source_kind") or "file"))} · {escape(str(item.get("imported_at") or ""))}</span><div class="mono">{escape(str(item.get("original_source") or item.get("saved_path") or ""))}</div></div>'
+        for item in add_log[:18]
+    ) or "<div class='entry-link'>Nothing has been added through the document inbox yet.</div>"
+    source_type_counts = Counter(entry.source_type for entry in entries)
+    source_type_cards = "".join(
+        f'<div class="mini-card"><strong>{escape(source_type)}</strong><span class="muted">{count} entries</span></div>'
+        for source_type, count in source_type_counts.most_common(8)
+    )
+    graph_data = graph_payload(entries, articles, backlinks, page_refs, note_to_articles, related_pages)
+    graph_hub_cards = "".join(
+        f'<a class="entry-link" href="{escape(item["url"])}"><strong>{escape(item["title"])}</strong><span class="muted">{escape(item["kind"])} · degree {item["degree"]}</span></a>'
+        for item in graph_data["hubs"][:16]
+    ) or "<div class='entry-link'>No connected pages yet.</div>"
+    graph_orphan_cards = "".join(
+        f'<a class="entry-link" href="{escape(item["url"])}"><strong>{escape(item["title"])}</strong><span class="muted">{escape(item["kind"])}</span></a>'
+        for item in graph_data["orphans"][:16]
+    ) or "<div class='entry-link'>No orphan pages.</div>"
     folder_counts = Counter(entry.folder or entry.source_name for entry in entries)
     source_counts = Counter(entry.source_name for entry in entries)
     folder_cards = "".join(
@@ -1738,6 +3197,8 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
           <div class="button-row">
             <a class="button" href="/chat/index.html" style="text-decoration:none;">Ask the wiki</a>
             <a class="button secondary" href="/browse/index.html" style="text-decoration:none;">Browse library</a>
+            <a class="button secondary" href="/sources/index.html" style="text-decoration:none;">Open sources</a>
+            <a class="button secondary" href="/graph/index.html" style="text-decoration:none;">Open graph</a>
             <a class="button secondary" href="/bookmarks/index.html" style="text-decoration:none;">Open bookmarks</a>
             <a class="button secondary" href="/bookmarks/insights/index.html" style="text-decoration:none;">Bookmark analytics</a>
             <a class="button secondary" href="/articles/index.html" style="text-decoration:none;">Browse absorbed articles</a>
@@ -1748,8 +3209,10 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
           <div class="stat-grid">
             <div class="stat"><strong>{len(entries)}</strong><span class="muted">notes indexed</span></div>
             <div class="stat"><strong>{len(articles)}</strong><span class="muted">absorbed articles</span></div>
+            <div class="stat"><strong>{len(document_entries)}</strong><span class="muted">imported documents</span></div>
             <div class="stat"><strong>{len(tag_map)}</strong><span class="muted">tag topics</span></div>
             <div class="stat"><strong>{sum(len(items) for items in backlinks.values())}</strong><span class="muted">backlinks</span></div>
+            <div class="stat"><strong>{len(graph_data["edges"])}</strong><span class="muted">graph edges</span></div>
           </div>
         </section>
         <section class="card">
@@ -1760,6 +3223,36 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             </div>
           </div>
           <div class="content-grid">{source_cards}</div>
+          <div class="content-grid" style="margin-top:12px;">{source_type_cards}</div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Document Inbox</div>
+              <h2 style="margin:6px 0 0;">Recently added documents</h2>
+            </div>
+            <a href="/sources/index.html">Open sources</a>
+          </div>
+          <div class="list">{recent_document_cards}</div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Connection Graph</div>
+              <h2 style="margin:6px 0 0;">Most connected pages</h2>
+            </div>
+            <a href="/graph/index.html">Open graph</a>
+          </div>
+          <div class="list">{graph_hub_cards}</div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Topic Wikis</div>
+              <h2 style="margin:6px 0 0;">Focused slices of the main corpus</h2>
+            </div>
+          </div>
+          <div class="list">{''.join(topic_scope_cards) or "<div class='entry-link'>No topic-scoped sub-wikis configured yet.</div>"}</div>
         </section>
         <section class="card">
           <div class="section-heading">
@@ -2261,6 +3754,243 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     }
     </script>
     """
+    document_ext_bars = render_bar_rows(document_ext_counts, limit=8)
+    sources_body = f"""
+    <div class="wide-grid">
+      <main class="list">
+        <section class="card hero">
+          <span class="kicker">Sources</span>
+          <h1>Everything feeding the second brain.</h1>
+          <p class="muted">Raw notes stay untouched. Imported documents land in the inbox, get normalized into entries, and become searchable and linkable across the wiki.</p>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Add</div>
+              <h2 style="margin:6px 0 0;">Add a document or URL</h2>
+            </div>
+          </div>
+          <form class="chat-form" data-add-form>
+            <input class="filter-input" type="url" name="url" placeholder="Paste a URL to ingest, or leave blank if uploading a file" />
+            <input class="filter-input" type="file" name="file" />
+            <input class="filter-input" type="text" name="title" placeholder="Optional title override" />
+            <input class="filter-input" type="text" name="tags" placeholder="Tags, comma separated" />
+            <input class="filter-input" type="text" name="aliases" placeholder="Aliases, comma separated" />
+            <label class="meta" style="display:flex;align-items:center;gap:10px;">
+              <input type="checkbox" name="with_absorb" />
+              Rerun absorb too
+            </label>
+            <div class="button-row">
+              <button class="button" type="submit">Add to wiki</button>
+            </div>
+          </form>
+          <div class="callout" data-add-status style="margin-top:16px;">Use either a URL or a file upload. The wiki will rebuild after ingest.</div>
+        </section>
+        <section class="card">
+          <div class="data-grid">
+            <div class="metric-card"><strong>{len(document_entries)}</strong><span class="muted">document inbox entries</span></div>
+            <div class="metric-card"><strong>{len(add_log)}</strong><span class="muted">add operations logged</span></div>
+            <div class="metric-card"><strong>{len(source_counts)}</strong><span class="muted">source names</span></div>
+            <div class="metric-card"><strong>{len(source_type_counts)}</strong><span class="muted">source types</span></div>
+            <div class="metric-card"><strong>{len(semantic_index.get("items", []))}</strong><span class="muted">semantic vectors cached</span></div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Recent Imports</div>
+              <h2 style="margin:6px 0 0;">Document inbox activity</h2>
+            </div>
+          </div>
+          <div class="list">{recent_import_cards}</div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Recent Docs</div>
+              <h2 style="margin:6px 0 0;">Latest imported documents</h2>
+            </div>
+          </div>
+          <div class="list">{recent_document_cards}</div>
+        </section>
+      </main>
+      <aside class="list">
+        <section class="card">
+          <h2>By source type</h2>
+          <div class="content-grid">{source_type_cards or "<div class='empty-state'>No source types yet.</div>"}</div>
+        </section>
+        <section class="card">
+          <h2>Document file types</h2>
+          <div class="bar-list">{document_ext_bars}</div>
+        </section>
+        <section class="card">
+          <div class="callout">
+            <strong>Add anything</strong>
+            <p class="muted" style="margin:8px 0 0;">Use <code>python3 -m personal_wiki.cli add &lt;path-or-url&gt;</code> to copy a file or fetch a URL into the inbox, then rebuild the wiki around it.</p>
+          </div>
+        </section>
+      </aside>
+    </div>
+    <script>
+    const addForm = document.querySelector('[data-add-form]');
+    const addStatus = document.querySelector('[data-add-status]');
+    if (addForm && addStatus) {{
+      addForm.addEventListener('submit', async (event) => {{
+        event.preventDefault();
+        const formData = new FormData(addForm);
+        const hasUrl = (formData.get('url') || '').toString().trim();
+        const fileValue = formData.get('file');
+        const hasFile = fileValue && typeof fileValue === 'object' && fileValue.size > 0;
+        if (!hasUrl && !hasFile) {{
+          addStatus.textContent = 'Choose a file or paste a URL first.';
+          return;
+        }}
+        addStatus.textContent = 'Adding source and rebuilding the wiki...';
+        try {{
+          const response = await fetch('/api/add', {{
+            method: 'POST',
+            body: formData,
+          }});
+          const payload = await response.json();
+          if (!response.ok) {{
+            throw new Error(payload.error || 'Add failed');
+          }}
+          const savedPath = payload.added && payload.added.saved_path ? payload.added.saved_path : 'saved';
+          addStatus.innerHTML = `Added <code>${{savedPath}}</code>. Rebuilt ${{payload.built && payload.built.entries ? payload.built.entries : ''}} entries. Refreshing this page...`;
+          setTimeout(() => window.location.reload(), 1200);
+        }} catch (error) {{
+          addStatus.textContent = error instanceof Error ? error.message : String(error);
+        }}
+      }});
+    }}
+    </script>
+    """
+    graph_body = f"""
+    <div class="wide-grid">
+      <main class="list">
+        <section class="card hero">
+          <span class="kicker">Graph</span>
+          <h1>How pages connect across the wiki.</h1>
+          <p class="muted">Edges come from explicit wiki links, absorbed note-to-article connections, and lightweight related-page inference from shared tags and terms.</p>
+        </section>
+        <section class="card">
+          <div class="data-grid">
+            <div class="metric-card"><strong>{len(graph_data["nodes"])}</strong><span class="muted">nodes</span></div>
+            <div class="metric-card"><strong>{len(graph_data["edges"])}</strong><span class="muted">edges</span></div>
+            <div class="metric-card"><strong>{len(graph_data["hubs"])}</strong><span class="muted">top hubs tracked</span></div>
+            <div class="metric-card"><strong>{len(graph_data["orphans"])}</strong><span class="muted">orphan candidates</span></div>
+            <div class="metric-card"><strong>{len(semantic_index.get("items", []))}</strong><span class="muted">semantic pages indexed</span></div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Hubs</div>
+              <h2 style="margin:6px 0 0;">Most connected pages</h2>
+            </div>
+          </div>
+          <div class="list">{graph_hub_cards}</div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Explorer</div>
+              <h2 style="margin:6px 0 0;">Inspect one node and its neighbors</h2>
+            </div>
+          </div>
+          <div class="filter-bar" style="grid-template-columns:minmax(0,2fr) auto;">
+            <input class="filter-input" data-graph-query placeholder="Search a page title..." />
+            <button class="button secondary" type="button" data-graph-reset>Reset</button>
+          </div>
+          <div class="results-grid" data-graph-results></div>
+          <div class="card" style="margin-top:16px; padding:18px;">
+            <p class="meta">Selected node</p>
+            <div data-graph-node class="empty-state">Pick a page to inspect its direct neighborhood.</div>
+          </div>
+        </section>
+      </main>
+      <aside class="list">
+        <section class="card">
+          <h2>Orphans</h2>
+          <div class="list">{graph_orphan_cards}</div>
+        </section>
+      </aside>
+    </div>
+    <script>
+    const graphQuery = document.querySelector('[data-graph-query]');
+    const graphResults = document.querySelector('[data-graph-results]');
+    const graphNode = document.querySelector('[data-graph-node]');
+    const graphReset = document.querySelector('[data-graph-reset]');
+    let graphPayloadData = null;
+
+    function graphNeighbors(nodeId) {{
+      const edges = graphPayloadData.edges.filter((edge) => edge.source === nodeId || edge.target === nodeId);
+      const neighborIds = new Set();
+      for (const edge of edges) {{
+        neighborIds.add(edge.source === nodeId ? edge.target : edge.source);
+      }}
+      return graphPayloadData.nodes.filter((node) => neighborIds.has(node.id));
+    }}
+
+    function renderGraphNode(node) {{
+      if (!node) {{
+        graphNode.innerHTML = '<div class="empty-state">Pick a page to inspect its direct neighborhood.</div>';
+        return;
+      }}
+      const neighbors = graphNeighbors(node.id);
+      graphNode.innerHTML = `
+        <div class="key-value-list">
+          <div class="key-value"><strong>Title</strong><span>${{node.title}}</span></div>
+          <div class="key-value"><strong>Kind</strong><span>${{node.kind}}</span></div>
+          <div class="key-value"><strong>Degree</strong><span>${{node.degree}}</span></div>
+        </div>
+        <div class="list" style="margin-top:14px;">
+          ${{neighbors.length ? neighbors.slice(0, 12).map((item) => `
+            <a class="entry-link" href="${{item.url}}">
+              <strong>${{item.title}}</strong>
+              <span class="muted">${{item.kind}} · degree ${{item.degree}}</span>
+            </a>
+          `).join('') : '<div class="entry-link">No neighboring pages.</div>'}}
+        </div>
+      `;
+    }}
+
+    function renderGraphResults(items) {{
+      graphResults.innerHTML = items.length ? items.map((item) => `
+        <button class="starter" type="button" data-graph-id="${{item.id}}">
+          <strong>${{item.title}}</strong><br />
+          <span class="muted">${{item.kind}} · degree ${{item.degree}}</span>
+        </button>
+      `).join('') : '<div class="empty-state">No graph nodes match that query.</div>';
+      for (const button of graphResults.querySelectorAll('[data-graph-id]')) {{
+        button.addEventListener('click', () => {{
+          const node = graphPayloadData.nodes.find((item) => item.id === button.getAttribute('data-graph-id'));
+          renderGraphNode(node);
+        }});
+      }}
+    }}
+
+    async function initGraph() {{
+      const response = await fetch('/graph.json');
+      graphPayloadData = await response.json();
+      const base = graphPayloadData.nodes.slice().sort((a, b) => b.degree - a.degree || a.title.localeCompare(b.title));
+      function applyGraphQuery() {{
+        const query = (graphQuery.value || '').trim().toLowerCase();
+        const items = !query ? base.slice(0, 30) : base.filter((item) => item.title.toLowerCase().includes(query)).slice(0, 30);
+        renderGraphResults(items);
+      }}
+      graphQuery.addEventListener('input', applyGraphQuery);
+      graphReset.addEventListener('click', () => {{
+        graphQuery.value = '';
+        renderGraphNode(null);
+        applyGraphQuery();
+      }});
+      applyGraphQuery();
+    }}
+
+    initGraph();
+    </script>
+    """
     (site_dir / "index.html").write_text(html_shell("Personal Wiki", index_body))
     (site_browse / "index.html").write_text(
         html_shell("Browse Library", browse_body, search_path="../search-index.json")
@@ -2271,6 +4001,12 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     (site_bookmark_insights / "index.html").write_text(
         html_shell("Bookmark Analytics", bookmark_insights_body, search_path="../../search-index.json")
     )
+    (site_sources / "index.html").write_text(
+        html_shell("Sources", sources_body, search_path="../search-index.json")
+    )
+    (site_graph / "index.html").write_text(
+        html_shell("Graph", graph_body, search_path="../search-index.json")
+    )
     (site_articles / "index.html").write_text(
         html_shell("Absorbed Articles", articles_index_body, search_path="../search-index.json")
     )
@@ -2278,6 +4014,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         html_shell("Ask the Wiki", chat_body, search_path="../search-index.json")
     )
     (site_dir / "search-index.json").write_text(json.dumps(search_items, indent=2), encoding="utf-8")
+    (site_dir / "graph.json").write_text(json.dumps(graph_data, indent=2, ensure_ascii=False), encoding="utf-8")
     (wiki_dir / "_backlinks.json").write_text(
         json.dumps(
             {
@@ -2294,8 +4031,72 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         json.dumps([article.to_frontmatter() for article in articles], indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+    (wiki_dir / "_graph.json").write_text(json.dumps(graph_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    (wiki_entries / "_index.md").write_text(
+        "# Entries Index\n\n"
+        + "\n".join(
+            f"- [{entry.title}](./{entry.slug}.md) [{entry.source_name}]"
+            for entry in sorted(entries, key=lambda item: item.title.lower())
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (wiki_articles / "_index.md").write_text(
+        "# Articles Index\n\n"
+        + "\n".join(
+            f"- [{article.title}](./{article.slug}.md) [{article.cluster_type}, {article.confidence}]"
+            for article in sorted(articles, key=lambda item: item.title.lower())
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (wiki_sources / "_index.md").write_text(
+        "# Sources Index\n\n## Source Names\n"
+        + "\n".join(
+            f"- {source}: {count} entries"
+            for source, count in source_counts.most_common()
+        )
+        + "\n\n## Source Types\n"
+        + "\n".join(
+            f"- {source_type}: {count} entries"
+            for source_type, count in source_type_counts.most_common()
+        )
+        + "\n\n## Recent Imports\n"
+        + (
+            "\n".join(
+                f"- {item.get('imported_at', '')}: {item.get('title') or Path(str(item.get('saved_path') or '')).stem} [{item.get('source_kind', 'file')}]"
+                for item in add_log[:40]
+            )
+            or "- None."
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (wiki_dir / "_log.md").write_text(
+        "# Add Log\n\n"
+        + (
+            "\n".join(
+                f"- {item.get('imported_at', '')}: {item.get('title') or Path(str(item.get('saved_path') or '')).stem} from {item.get('original_source') or item.get('saved_path')}"
+                for item in add_log[:80]
+            )
+            or "- No document inbox activity yet."
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (wiki_dir / "_index.md").write_text(
-        "# Personal Wiki Index\n\n## Articles\n"
+        "# Personal Wiki Index\n\n## System Files\n"
+        + "- [Sources](./sources/_index.md)\n"
+        + "- [Add Log](./_log.md)\n"
+        + "- [Graph](./_graph.json)\n\n## Topic Wikis\n"
+        + (
+            "\n".join(
+                f"- [{summary['title']}](./wikis/{summary['slug']}/_index.md) [{summary['entries']} notes, {summary['articles']} articles]"
+                for summary in topic_scope_summaries
+            )
+            or "- None configured."
+        )
+        + "\n\n## Articles\n"
         + "\n".join(
             f"- [{article.title}](/articles/{article.slug}.html) [{article.cluster_type}]"
             for article in sorted(articles, key=lambda item: item.title.lower())
@@ -2308,15 +4109,265 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         + "\n",
         encoding="utf-8",
     )
+
+    for topic in topic_wikis:
+        scoped_entries = [entry for entry in entries if topic.slug in entry_scopes.get(entry.id, [])]
+        scoped_articles = [article for article in articles if topic.slug in article_scopes.get(article.id, [])]
+        if not scoped_entries and not scoped_articles:
+            continue
+        site_topic_root = site_wikis / topic.slug
+        site_topic_browse = site_topic_root / "browse"
+        site_topic_articles = site_topic_root / "articles"
+        site_topic_chat = site_topic_root / "chat"
+        wiki_topic_root = wiki_wikis / topic.slug
+        for directory in (site_topic_root, site_topic_browse, site_topic_articles, site_topic_chat, wiki_topic_root):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        scoped_items = [item for item in search_items if topic.slug in item.get("scopes", [])]
+        article_cards_scope = "".join(
+            f'<a class="entry-link" href="/articles/{article.slug}.html"><strong>{escape(article.title)}</strong><span class="muted">{escape(article.cluster_type)} · {escape(article.confidence)} confidence</span><div>{escape(article.summary)}</div></a>'
+            for article in sorted(scoped_articles, key=lambda item: item.title.lower())
+        ) or "<div class='entry-link'>No scoped articles yet.</div>"
+        note_cards_scope = "".join(
+            f'<a class="entry-link" href="/entries/{entry.slug}.html"><strong>{escape(entry.title)}</strong><span class="muted">{escape(entry.folder or entry.source_name)}</span><div>{escape(entry.excerpt)}</div></a>'
+            for entry in sorted(scoped_entries, key=lambda item: item.date or "", reverse=True)[:24]
+        ) or "<div class='entry-link'>No scoped notes yet.</div>"
+        scope_index_body = f"""
+        <div class="wide-grid">
+          <main class="list">
+            <section class="card hero">
+              <span class="kicker">Topic Wiki</span>
+              <h1>{escape(topic.title)}</h1>
+              <p class="muted">{escape(topic.description or f"Focused slice of the global wiki for {topic.title}.")}</p>
+              <div class="button-row">
+                <a class="button" href="/wikis/{topic.slug}/chat/index.html" style="text-decoration:none;">Ask this topic</a>
+                <a class="button secondary" href="/wikis/{topic.slug}/browse/index.html" style="text-decoration:none;">Browse this topic</a>
+                <a class="button secondary" href="/wikis/{topic.slug}/articles/index.html" style="text-decoration:none;">Topic articles</a>
+              </div>
+            </section>
+            <section class="card">
+              <div class="stat-grid">
+                <div class="stat"><strong>{len(scoped_entries)}</strong><span class="muted">notes in scope</span></div>
+                <div class="stat"><strong>{len(scoped_articles)}</strong><span class="muted">articles in scope</span></div>
+              </div>
+            </section>
+            <section class="card">
+              <h2>Articles</h2>
+              <div class="list">{article_cards_scope}</div>
+            </section>
+            <section class="card">
+              <h2>Notes</h2>
+              <div class="list">{note_cards_scope}</div>
+            </section>
+          </main>
+          <aside class="list">
+            <section class="card">
+              <h2>Return</h2>
+              <p><a href="/index.html">Back to the main wiki</a></p>
+            </section>
+          </aside>
+        </div>
+        """
+        scope_browse_body = f"""
+        <div class="split-panels">
+          <main class="list">
+            <section class="card hero">
+              <span class="kicker">Topic Browse</span>
+              <h1>{escape(topic.title)}</h1>
+              <p class="muted">Search only within this topic-scoped projection.</p>
+            </section>
+            <section class="card">
+              <div class="filter-bar">
+                <input class="filter-input" data-scope-query placeholder="Search this topic wiki..." />
+                <select class="filter-select" data-scope-kind>
+                  <option value="">All types</option>
+                  <option value="note">Notes</option>
+                  <option value="article">Articles</option>
+                </select>
+              </div>
+              <div class="results-grid" data-scope-results></div>
+            </section>
+          </main>
+          <aside class="list">
+            <section class="card">
+              <h2>Scope</h2>
+              <p class="muted">{escape(topic.description or topic.title)}</p>
+            </section>
+          </aside>
+        </div>
+        <script>
+        const scopeQueryInput = document.querySelector('[data-scope-query]');
+        const scopeKindSelect = document.querySelector('[data-scope-kind]');
+        const scopeResults = document.querySelector('[data-scope-results]');
+        let scopeItems = [];
+        function scopeScore(item, query) {{
+          const terms = (query.toLowerCase().match(/[a-z0-9]+/g) || []);
+          if (!terms.length) return 1;
+          let score = 0;
+          const hay = `${{item.title}} ${{item.excerpt || ''}} ${{(item.tags || []).join(' ')}} ${{item.meta || ''}}`.toLowerCase();
+          for (const term of terms) {{
+            if (hay.includes(term)) score += 1;
+          }}
+          return score;
+        }}
+        function renderScopeItems(items) {{
+          scopeResults.innerHTML = items.length ? items.map((item) => `
+            <a class="entry-link" href="${{item.url}}">
+              <strong>${{item.title}}</strong>
+              <span class="muted">${{item.kind}} · ${{item.meta || ''}}</span>
+              <div>${{item.excerpt || ''}}</div>
+            </a>
+          `).join('') : '<div class="empty-state">No matches in this topic wiki.</div>';
+        }}
+        function applyScopeFilters() {{
+          const query = scopeQueryInput.value.trim();
+          const kind = scopeKindSelect.value;
+          const rows = scopeItems.filter((item) => (!kind || item.kind === kind) && (!query || scopeScore(item, query) > 0));
+          renderScopeItems(rows.slice(0, 200));
+        }}
+        async function initScopeBrowse() {{
+          const response = await fetch('../search-index.json');
+          scopeItems = await response.json();
+          [scopeQueryInput, scopeKindSelect].forEach((node) => node.addEventListener('input', applyScopeFilters));
+          scopeKindSelect.addEventListener('change', applyScopeFilters);
+          applyScopeFilters();
+        }}
+        initScopeBrowse();
+        </script>
+        """
+        scope_articles_body = f"""
+        <div class="grid">
+          <main class="list">
+            <section class="card hero">
+              <span class="kicker">Topic Articles</span>
+              <h1>{escape(topic.title)}</h1>
+              <p class="muted">Absorbed articles that match this topic scope.</p>
+            </section>
+            <section class="card">
+              <div class="list">{article_cards_scope}</div>
+            </section>
+          </main>
+          <aside class="card">
+            <h2>Return</h2>
+            <p><a href="/wikis/{topic.slug}/index.html">Back to topic wiki</a></p>
+          </aside>
+        </div>
+        """
+        scope_chat_body = f"""
+        <div class="wide-grid">
+          <main class="chat-shell">
+            <section class="card hero">
+              <span class="kicker">Ask This Topic</span>
+              <h1>{escape(topic.title)}</h1>
+              <p class="muted">This asks the same wiki API, but only over pages tagged into this topic-scoped projection.</p>
+            </section>
+            <section class="card">
+              <form class="chat-form" data-chat-form>
+                <textarea class="chat-input" name="query" placeholder="Ask about {escape(topic.title).lower()}"></textarea>
+                <div class="button-row">
+                  <button class="button" type="submit">Ask</button>
+                  <button class="button secondary" type="button" data-clear-chat>Clear</button>
+                </div>
+              </form>
+            </section>
+            <section class="card">
+              <p class="meta">Answer</p>
+              <div class="answer-panel" data-chat-answer>Ask a question to get a synthesis grounded in this topic wiki.</div>
+            </section>
+            <section class="card">
+              <p class="meta">Sources</p>
+              <div class="source-grid" data-chat-sources></div>
+            </section>
+          </main>
+        </div>
+        <script>
+        const topicScope = {json.dumps(topic.slug)};
+        const topicChatForm = document.querySelector('[data-chat-form]');
+        const topicAnswerBox = document.querySelector('[data-chat-answer]');
+        const topicSourceBox = document.querySelector('[data-chat-sources]');
+        const topicClearButton = document.querySelector('[data-clear-chat]');
+        function renderTopicSources(items) {{
+          topicSourceBox.innerHTML = items.length ? items.map((item) => `
+            <a class="entry-link" href="${{item.url}}">
+              <strong>${{item.title}}</strong>
+              <span class="muted">${{item.kind}} · ${{item.folder || item.source_name || ''}}</span>
+              <div>${{item.excerpt || ''}}</div>
+            </a>
+          `).join('') : '<div class="entry-link">No supporting pages found.</div>';
+        }}
+        async function askTopicWiki(query) {{
+          topicAnswerBox.textContent = 'Thinking through this topic wiki...';
+          topicSourceBox.innerHTML = '';
+          const response = await fetch('/api/chat', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ query, scope: topicScope }}),
+          }});
+          const payload = await response.json();
+          topicAnswerBox.textContent = payload.answer || 'No answer returned.';
+          renderTopicSources(payload.sources || []);
+        }}
+        topicChatForm.addEventListener('submit', async (event) => {{
+          event.preventDefault();
+          const query = new FormData(topicChatForm).get('query').toString().trim();
+          if (!query) return;
+          await askTopicWiki(query);
+        }});
+        topicClearButton.addEventListener('click', () => {{
+          topicChatForm.querySelector('textarea[name="query"]').value = '';
+          topicAnswerBox.textContent = 'Ask a question to get a synthesis grounded in this topic wiki.';
+          topicSourceBox.innerHTML = '';
+        }});
+        </script>
+        """
+        (site_topic_root / "index.html").write_text(html_shell(topic.title, scope_index_body, search_path="./search-index.json"))
+        (site_topic_root / "search-index.json").write_text(json.dumps(scoped_items, indent=2, ensure_ascii=False), encoding="utf-8")
+        (site_topic_browse / "index.html").write_text(html_shell(f"{topic.title} Browse", scope_browse_body, search_path="../search-index.json"))
+        (site_topic_articles / "index.html").write_text(html_shell(f"{topic.title} Articles", scope_articles_body, search_path="../search-index.json"))
+        (site_topic_chat / "index.html").write_text(html_shell(f"{topic.title} Ask", scope_chat_body, search_path="../search-index.json"))
+        (wiki_topic_root / "_search_index.json").write_text(json.dumps(scoped_items, indent=2, ensure_ascii=False), encoding="utf-8")
+        (wiki_topic_root / "_articles.json").write_text(
+            json.dumps([article.to_frontmatter() for article in scoped_articles], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (wiki_topic_root / "_index.md").write_text(
+            f"# {topic.title}\n\n"
+            + (topic.description + "\n\n" if topic.description else "")
+            + "## Articles\n"
+            + (
+                "\n".join(f"- [{article.title}](../../articles/{article.slug}.md) [{article.confidence}]" for article in sorted(scoped_articles, key=lambda item: item.title.lower()))
+                or "- None."
+            )
+            + "\n\n## Notes\n"
+            + (
+                "\n".join(f"- [{entry.title}](../../entries/{entry.slug}.md) [{entry.source_name}]" for entry in sorted(scoped_entries, key=lambda item: item.title.lower()))
+                or "- None."
+            )
+            + "\n",
+            encoding="utf-8",
+        )
     return {
         "entries": len(entries),
         "articles": len(articles),
         "tags": len(tag_map),
         "backlinks": sum(len(v) for v in backlinks.values()),
+        "semantic_items": len(semantic_index.get("items", [])),
     }
 
 
-def query_entries(config: dict[str, Any], query: str, limit: int = 8) -> list[dict[str, Any]]:
+def query_entries(config: dict[str, Any], query: str, limit: int = 8, scope: str | None = None) -> list[dict[str, Any]]:
     entries = load_raw_entries(config)
     articles = load_absorbed_articles(config)
-    return build_query_results(entries, articles, query, limit=limit)
+    topics = load_topic_wikis(config)
+    entry_scopes, article_scopes = build_topic_memberships(entries, articles, topics)
+    lexical_results = build_query_results(
+        entries,
+        articles,
+        query,
+        limit=limit,
+        scope=scope,
+        entry_scopes=entry_scopes,
+        article_scopes=article_scopes,
+    )
+    semantic_hits = semantic_hits_for_query(config, query, scope=scope)
+    return merge_query_results(lexical_results, semantic_hits, entries, articles, limit)

@@ -5,18 +5,37 @@ import http.server
 import json
 import shutil
 import textwrap
+import warnings
 from pathlib import Path
 
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+import cgi
+
 from .core import (
+    add_document,
+    add_uploaded_document,
     absorb_entries,
     answer_query,
     build_hosted_query_corpus,
     build_site,
     ingest_sources,
+    lint_wiki,
     load_config,
     query_entries,
     workspace_paths,
 )
+
+
+def parse_csv_args(values: list[str] | None) -> list[str]:
+    if not values:
+        return []
+    items: list[str] = []
+    for value in values:
+        for piece in str(value).split(","):
+            cleaned = piece.strip()
+            if cleaned:
+                items.append(cleaned)
+    return items
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,15 +60,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compile raw entries into wiki markdown and site output",
         parents=[config_parent],
     )
+    lint = subparsers.add_parser("lint", help="Run structural health checks on the built wiki", parents=[config_parent])
+    lint.add_argument("--fix", action="store_true", help="Auto-fix safe generated-markdown issues")
     subparsers.add_parser("all", help="Run ingest and build", parents=[config_parent])
+    add = subparsers.add_parser("add", help="Add a local file or URL into the document inbox", parents=[config_parent])
+    add.add_argument("target")
+    add.add_argument("--title")
+    add.add_argument("--tags", action="append", help="Comma-separated tags; may be repeated")
+    add.add_argument("--aliases", action="append", help="Comma-separated aliases; may be repeated")
+    add.add_argument("--with-absorb", action="store_true", help="Also rerun absorb before build")
+    add.add_argument("--no-build", action="store_true", help="Only add the document without rebuilding the wiki")
 
     query = subparsers.add_parser("query", help="Run a local relevance query", parents=[config_parent])
     query.add_argument("text")
     query.add_argument("--limit", type=int, default=8)
+    query.add_argument("--scope", help="Optional topic wiki slug to query within")
 
     ask = subparsers.add_parser("ask", help="Answer a question from the local wiki", parents=[config_parent])
     ask.add_argument("text")
     ask.add_argument("--limit", type=int, default=6)
+    ask.add_argument("--scope", help="Optional topic wiki slug to answer within")
 
     serve = subparsers.add_parser("serve", help="Serve the generated site locally", parents=[config_parent])
     serve.add_argument("--port", type=int, default=4010)
@@ -193,13 +223,17 @@ def hosted_chat_api_source() -> str:
             const payload = await parseBody(req);
             const query = String(payload.query || '').trim();
             const limit = Math.max(1, Math.min(Number(payload.limit || 6), 12));
+            const scope = typeof payload.scope === 'string' ? payload.scope.trim() : '';
             if (!query) {
               res.status(400).json({ error: 'query is required' });
               return;
             }
 
             const corpus = await loadCorpus();
-            const sources = rankSources(corpus, query, limit);
+            const filteredCorpus = scope
+              ? corpus.filter((item) => Array.isArray(item.scopes) && item.scopes.includes(scope))
+              : corpus;
+            const sources = rankSources(filteredCorpus, query, limit);
             if (!sources.length) {
               res.status(200).json({
                 mode: 'fallback',
@@ -308,13 +342,37 @@ def run() -> None:
         stats = build_site(config)
         print(json.dumps({"built": stats, "site": f"{config['workspace_dir']}/site/index.html"}, indent=2))
 
+    if args.command == "lint":
+        report = lint_wiki(config, fix=bool(args.fix))
+        print(json.dumps(report, indent=2))
+        if report["error_count"] > 0:
+            raise SystemExit(1)
+
     if args.command == "query":
-        results = query_entries(config, args.text, limit=args.limit)
+        results = query_entries(config, args.text, limit=args.limit, scope=args.scope)
         print(json.dumps(results, indent=2))
 
     if args.command == "ask":
-        answer = answer_query(config, args.text, limit=args.limit)
+        answer = answer_query(config, args.text, limit=args.limit, scope=args.scope)
         print(json.dumps(answer, indent=2))
+
+    if args.command == "add":
+        result = add_document(
+            config,
+            args.target,
+            title=args.title,
+            tags=parse_csv_args(args.tags),
+            aliases=parse_csv_args(args.aliases),
+        )
+        payload: dict[str, object] = {"added": result}
+        if not args.no_build:
+            entries = ingest_sources(config)
+            payload["ingested"] = len(entries)
+            if args.with_absorb:
+                payload["absorbed"] = absorb_entries(config)
+            payload["built"] = build_site(config)
+            payload["site"] = f"{config['workspace_dir']}/site/index.html"
+        print(json.dumps(payload, indent=2))
 
     if args.command == "serve":
         directory = Path(config["workspace_dir"]) / "site"
@@ -323,33 +381,100 @@ def run() -> None:
             def __init__(self, *handler_args, **handler_kwargs):
                 super().__init__(*handler_args, directory=str(directory), **handler_kwargs)
 
+            def send_json(self, status: int, payload: dict[str, object]) -> None:
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/api/chat":
-                    self.send_error(404, "Not found")
+                if self.path == "/api/chat":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length) if length else b"{}"
+                    try:
+                        payload = json.loads(raw_body.decode("utf-8"))
+                        query = str(payload.get("query", "")).strip()
+                        limit = int(payload.get("limit", 6))
+                        scope = str(payload.get("scope", "")).strip() or None
+                        if not query:
+                            raise ValueError("query is required")
+                        response_body = answer_query(config, query, limit=limit, scope=scope)
+                        self.send_json(200, response_body)
+                    except Exception as exc:
+                        self.send_json(400, {"error": str(exc)})
                     return
 
-                length = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(length) if length else b"{}"
-                try:
-                    payload = json.loads(raw_body.decode("utf-8"))
-                    query = str(payload.get("query", "")).strip()
-                    limit = int(payload.get("limit", 6))
-                    if not query:
-                        raise ValueError("query is required")
-                    response_body = answer_query(config, query, limit=limit)
-                    encoded = json.dumps(response_body, ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(encoded)))
-                    self.end_headers()
-                    self.wfile.write(encoded)
-                except Exception as exc:
-                    encoded = json.dumps({"error": str(exc)}).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(encoded)))
-                    self.end_headers()
-                    self.wfile.write(encoded)
+                if self.path == "/api/add":
+                    try:
+                        content_type = self.headers.get("Content-Type", "")
+                        tags: list[str] = []
+                        aliases: list[str] = []
+                        title = None
+                        rebuild_absorb = False
+                        result = None
+                        if "multipart/form-data" in content_type:
+                            form = cgi.FieldStorage(
+                                fp=self.rfile,
+                                headers=self.headers,
+                                environ={
+                                    "REQUEST_METHOD": "POST",
+                                    "CONTENT_TYPE": content_type,
+                                    "CONTENT_LENGTH": self.headers.get("Content-Length", "0"),
+                                },
+                            )
+                            title = form.getfirst("title") or None
+                            tags = parse_csv_args([form.getfirst("tags", "")])
+                            aliases = parse_csv_args([form.getfirst("aliases", "")])
+                            rebuild_absorb = str(form.getfirst("with_absorb", "")).lower() in {"1", "true", "on", "yes"}
+                            url = (form.getfirst("url") or "").strip()
+                            upload = form["file"] if "file" in form else None
+                            if upload is not None and getattr(upload, "file", None) is not None and getattr(upload, "filename", None):
+                                result = add_uploaded_document(
+                                    config,
+                                    upload.filename,
+                                    upload.file.read(),
+                                    title=title,
+                                    tags=tags,
+                                    aliases=aliases,
+                                )
+                            elif url:
+                                result = add_document(config, url, title=title, tags=tags, aliases=aliases)
+                            else:
+                                raise ValueError("Provide a file upload or URL.")
+                        else:
+                            length = int(self.headers.get("Content-Length", "0"))
+                            raw_body = self.rfile.read(length) if length else b"{}"
+                            payload = json.loads(raw_body.decode("utf-8"))
+                            target = str(payload.get("target", "")).strip()
+                            title = str(payload.get("title", "")).strip() or None
+                            tags = parse_csv_args(payload.get("tags") if isinstance(payload.get("tags"), list) else [str(payload.get("tags", ""))])
+                            aliases = parse_csv_args(payload.get("aliases") if isinstance(payload.get("aliases"), list) else [str(payload.get("aliases", ""))])
+                            rebuild_absorb = bool(payload.get("with_absorb"))
+                            if not target:
+                                raise ValueError("target is required")
+                            result = add_document(config, target, title=title, tags=tags, aliases=aliases)
+
+                        entries = ingest_sources(config)
+                        absorb_stats = absorb_entries(config) if rebuild_absorb else None
+                        build_stats = build_site(config)
+                        response_payload: dict[str, object] = {
+                            "added": result,
+                            "ingested": len(entries),
+                            "built": build_stats,
+                            "site": f"{config['workspace_dir']}/site/index.html",
+                        }
+                        if absorb_stats is not None:
+                            response_payload["absorbed"] = absorb_stats
+                        self.send_json(200, response_payload)
+                    except Exception as exc:
+                        self.send_json(400, {"error": str(exc)})
+                    return
+
+                else:
+                    self.send_error(404, "Not found")
+                    return
 
         with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), WikiHandler) as server:
             print(f"Serving {directory} at http://127.0.0.1:{args.port}/index.html")

@@ -13,6 +13,13 @@
     "max_body_chars_per_entry": 1400,
     "skip_tags": []
   },
+  "semantic": {
+    "enabled": true,
+    "use_embeddings_if_available": true,
+    "model": "text-embedding-3-small",
+    "dimensions": 512,
+    "exclude_source_types": ["fieldtheory_jsonl"]
+  },
   "sources": [
     {
       "type": "obsidian",
@@ -35,6 +42,20 @@
       "type": "fieldtheory_jsonl",
       "label": "x-bookmarks",
       "path": "~/.ft-bookmarks/bookmarks.jsonl"
+    }
+  ],
+  "topic_wikis": [
+    {
+      "title": "AI Agents",
+      "description": "Scoped slice for agent, automation, and LLM tooling notes.",
+      "tags": ["ai-agents", "agents", "llm"],
+      "folders": ["Work Notes/AI Agents*"]
+    },
+    {
+      "title": "Co-Lending",
+      "description": "Scoped slice for co-lending strategy, product, and middleware notes.",
+      "tags": ["co-lending", "lending", "middleware"],
+      "folders": ["Work Notes/Co-Lending*"]
     }
   ]
 }

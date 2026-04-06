@@ -2,14 +2,17 @@
 
 This is a file-first personal wiki builder inspired by the absorb-style workflow in the referenced gist, adapted to a local markdown corpus.
 
-It does five things:
+It does seven things:
 
 1. Ingests markdown from an Obsidian vault and local Notion snapshot folders.
-2. Optionally ingests X/Twitter bookmarks from Field Theory CLI JSONL exports.
-3. Normalizes source notes into `personal_wiki_workspace/raw/entries`.
-4. Runs an `absorb` phase that synthesizes durable concept articles from recurring folders and tags.
-5. Compiles notes and absorbed articles into `personal_wiki_workspace/wiki` with `_index.md`, `_backlinks.json`, and `_articles.json`.
-6. Builds a searchable static site in `personal_wiki_workspace/site`.
+2. Adds arbitrary files or URLs into `personal_wiki_workspace/sources/inbox` through `python3 -m personal_wiki.cli add`.
+3. Optionally ingests X/Twitter bookmarks from Field Theory CLI JSONL exports.
+4. Normalizes source notes into `personal_wiki_workspace/raw/entries`.
+5. Runs an `absorb` phase that synthesizes durable concept articles from recurring folders and tags.
+6. Compiles notes and absorbed articles into `personal_wiki_workspace/wiki` with `_index.md`, `_backlinks.json`, `_graph.json`, `_log.md`, and `_articles.json`.
+7. Builds a semantic index for notes and articles when embeddings are available, then uses it to improve related-document suggestions and hybrid query ranking.
+8. Builds a searchable static site in `personal_wiki_workspace/site`, including Sources and Graph views.
+9. Optionally builds topic-scoped sub-wikis as filtered projections under `site/wikis/<slug>` and `wiki/wikis/<slug>`.
 
 ## Commands
 
@@ -18,8 +21,14 @@ python3 -m personal_wiki.cli ingest --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli absorb --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli build --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli all --config personal_wiki/config.local.json
+python3 -m personal_wiki.cli add ~/Downloads/paper.pdf --tags research,pdf --config personal_wiki/config.local.json
+python3 -m personal_wiki.cli add "https://example.com/report" --title "Example Report" --with-absorb --config personal_wiki/config.local.json
+python3 -m personal_wiki.cli lint --config personal_wiki/config.local.json
+python3 -m personal_wiki.cli lint --fix --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli query "voice journal architecture"
+python3 -m personal_wiki.cli query "agent loop" --scope ai-agents
 python3 -m personal_wiki.cli ask "What themes keep repeating in my product notes?"
+python3 -m personal_wiki.cli ask "What keeps repeating in my co-lending notes?" --scope co-lending
 python3 -m personal_wiki.cli serve --port 4010
 python3 -m personal_wiki.cli bundle-hosted --config personal_wiki/config.local.json --output /tmp/personal-wiki-ui-deploy
 ```
@@ -28,10 +37,13 @@ When the local server is running, the generated site now includes:
 
 - `/index.html`: the main wiki home
 - `/browse/index.html`: a client-side library browser for notes, articles, and imported bookmarks
+- `/sources/index.html`: source inventory, add-log view, and recent imported documents
+- `/graph/index.html`: graph explorer for explicit links, absorbed edges, and related-page inference
 - `/bookmarks/index.html`: a dedicated X/Twitter bookmark view
 - `/bookmarks/insights/index.html`: precomputed bookmark analytics for authors, domains, languages, and time windows
 - `/articles/index.html`: absorbed article archive
 - `/chat/index.html`: chat-with-your-wiki page backed by `POST /api/chat`
+- `/wikis/<slug>/index.html`: optional topic-scoped sub-wiki home
 
 ## Hosted private deployment
 
@@ -65,6 +77,8 @@ The hosted bundle includes:
 - `api/chat.mjs` so hosted `Ask` works too
 - `vercel.json` that packages the query corpus with the serverless function
 
+If you define `topic_wikis` in config, the hosted `Ask` endpoint also accepts a `scope` and the generated topic pages call the API in scoped mode.
+
 If the bundle contains your real notes and bookmarks, keep Vercel Authentication enabled on the project unless you explicitly want that corpus public.
 
 ## Source Model
@@ -73,6 +87,22 @@ If the bundle contains your real notes and bookmarks, keep Vercel Authentication
 - `notion-export`: local markdown exported from Notion into the vault
 - `notion-connected`: session-captured Notion pages saved as markdown snapshots
 - `fieldtheory_jsonl`: X/Twitter bookmarks synced by `fieldtheory-cli` into `~/.ft-bookmarks/bookmarks.jsonl`
+- `document_tree`: implicit inbox source under `personal_wiki_workspace/sources/inbox`
+
+## Document inbox
+
+- `python3 -m personal_wiki.cli add <path-or-url>` copies a local file or fetches a URL into the inbox and writes a `.meta.json` sidecar.
+- Supported extracted types are markdown, text, HTML, PDF, and DOCX. Unknown `text/*` files are also ingested as plain text.
+- `add` rebuilds ingest + site by default, and `--with-absorb` also reruns article synthesis.
+- Imported documents show up in search, Browse, Sources, and the Graph view, and they participate in linked-document suggestions.
+- The local Sources page now includes a UI form for file upload or URL ingest via the local `serve` API.
+
+## Semantic retrieval
+
+- The semantic layer writes cache/index files under `personal_wiki_workspace/semantic/`.
+- It skips the large bookmark stream by default and focuses on local notes, imported docs, and absorbed articles.
+- When `OPENAI_API_KEY` is present, the builder uses `text-embedding-3-small` to create vectors and the query layer uses them for hybrid retrieval.
+- Without an API key, the semantic index still exists structurally, but the system falls back to lexical ranking and related-document heuristics.
 
 ## Field Theory integration
 
@@ -113,6 +143,14 @@ The generated bookmark UI includes:
 - If no API key is present, or the model call fails or times out, the pipeline falls back to deterministic article generation so the wiki still builds cleanly.
 - The current default absorb model is configured in the JSON config and can be changed there.
 - Field Theory bookmark entries are excluded from absorb by default so thousands of bookmarks do not swamp the concept-article layer.
+
+## Reused llm-wiki ideas
+
+- Absorbed articles now carry richer frontmatter including `aliases`, `confidence`, and `source_count`.
+- Exported markdown in `personal_wiki_workspace/wiki` now uses dual-linking for internal references: `[[Name]] ([Name](...))`.
+- `lint` checks unresolved or ambiguous internal links, empty summaries, and missing generated index files.
+- `lint --fix` safely patches generated wiki markdown to strip unresolved or ambiguous internal link markup without mutating your raw source notes.
+- `topic_wikis` lets you define filtered sub-wikis without losing the global wiki.
 
 ## Notion snapshots
 

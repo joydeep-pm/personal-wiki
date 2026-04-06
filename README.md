@@ -1,13 +1,15 @@
 # Personal Wiki
 
-File-first personal wiki builder for local markdown notes, connected Notion snapshots, and X/Twitter bookmarks synced through Field Theory.
+File-first personal wiki builder for local markdown notes, imported documents, connected Notion snapshots, and X/Twitter bookmarks synced through Field Theory.
 
 The project does four main things:
 
 1. Ingests markdown notes from sources like Obsidian and local Notion snapshots.
-2. Optionally ingests X bookmarks from `~/.ft-bookmarks/bookmarks.jsonl`.
-3. Synthesizes recurring notes into higher-level concept articles through an `absorb` phase.
-4. Builds a searchable local site with browse, article, chat, bookmark, and bookmark-analytics views.
+2. Lets you add arbitrary files or URLs into a document inbox for normalization and indexing.
+3. Optionally ingests X bookmarks from `~/.ft-bookmarks/bookmarks.jsonl`.
+4. Synthesizes recurring notes into higher-level concept articles through an `absorb` phase.
+5. Builds a semantic side index for local notes and articles when embeddings are available.
+6. Builds a searchable local site with browse, sources, graph, article, chat, bookmark, bookmark-analytics, and optional topic-sub-wiki views.
 
 ## Install
 
@@ -30,7 +32,12 @@ python3 -m personal_wiki.cli ingest --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli absorb --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli build --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli all --config personal_wiki/config.sample.json
+python3 -m personal_wiki.cli add ~/Downloads/paper.pdf --tags research,pdf --config personal_wiki/config.sample.json
+python3 -m personal_wiki.cli add "https://example.com/report" --title "Example Report" --with-absorb --config personal_wiki/config.sample.json
+python3 -m personal_wiki.cli lint --config personal_wiki/config.sample.json
+python3 -m personal_wiki.cli lint --fix --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli query "co lending"
+python3 -m personal_wiki.cli query "agents" --scope ai-agents
 python3 -m personal_wiki.cli ask "What themes keep repeating in my notes?"
 python3 -m personal_wiki.cli serve --config personal_wiki/config.sample.json --port 4010
 python3 -m personal_wiki.cli bundle-hosted --config personal_wiki/config.sample.json --output /tmp/personal-wiki-ui-deploy
@@ -40,10 +47,13 @@ The generated site includes:
 
 - `/index.html`
 - `/browse/index.html`
+- `/sources/index.html`
+- `/graph/index.html`
 - `/bookmarks/index.html`
 - `/bookmarks/insights/index.html`
 - `/articles/index.html`
 - `/chat/index.html`
+- `/wikis/<slug>/index.html`
 
 If you want to host the actual wiki UI privately on Vercel without committing your personal corpus into GitHub, use `bundle-hosted` to generate a deploy bundle locally and then deploy that bundle directly with the Vercel CLI.
 

@@ -33,6 +33,7 @@ python3 -m personal_wiki.cli all --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli query "co lending"
 python3 -m personal_wiki.cli ask "What themes keep repeating in my notes?"
 python3 -m personal_wiki.cli serve --config personal_wiki/config.sample.json --port 4010
+python3 -m personal_wiki.cli bundle-hosted --config personal_wiki/config.sample.json --output /tmp/personal-wiki-ui-deploy
 ```
 
 The generated site includes:
@@ -43,5 +44,7 @@ The generated site includes:
 - `/bookmarks/insights/index.html`
 - `/articles/index.html`
 - `/chat/index.html`
+
+If you want to host the actual wiki UI privately on Vercel without committing your personal corpus into GitHub, use `bundle-hosted` to generate a deploy bundle locally and then deploy that bundle directly with the Vercel CLI.
 
 More detailed package notes live in `personal_wiki/README.md`.

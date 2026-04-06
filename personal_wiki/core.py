@@ -964,6 +964,60 @@ def build_result_context(
     }
 
 
+def build_hosted_query_corpus(
+    config: dict[str, Any],
+    *,
+    note_char_limit: int = 2200,
+    article_char_limit: int = 2600,
+) -> list[dict[str, Any]]:
+    entries = load_raw_entries(config)
+    articles = load_absorbed_articles(config)
+    corpus: list[dict[str, Any]] = []
+
+    for entry in entries:
+        corpus.append(
+            {
+                "title": entry.title,
+                "kind": "note",
+                "meta": entry.folder or entry.source_name,
+                "folder": entry.folder,
+                "source_name": entry.source_name,
+                "source_type": entry.source_type,
+                "tags": entry.tags,
+                "excerpt": entry.excerpt,
+                "content": truncate_text(entry.body, note_char_limit),
+                "url": f"/entries/{entry.slug}.html",
+                "date": entry.date,
+            }
+        )
+
+    for article in articles:
+        corpus.append(
+            {
+                "title": article.title,
+                "kind": "article",
+                "meta": f"{article.cluster_type}: {article.cluster_key}",
+                "folder": article.cluster_key,
+                "source_name": article.generated_with,
+                "source_type": "article",
+                "tags": article.tags,
+                "excerpt": article.summary,
+                "content": truncate_text(article.body, article_char_limit),
+                "url": f"/articles/{article.slug}.html",
+                "date": None,
+            }
+        )
+
+    return corpus
+
+
+def fallback_answer_from_sources(query: str, contextual_sources: list[dict[str, Any]]) -> str:
+    lines = [f"Best matches for '{query}':"]
+    for item in contextual_sources:
+        lines.append(f"- {item['title']} ({item['kind']}): {item['excerpt']}")
+    return "\n".join(lines)
+
+
 def answer_query(config: dict[str, Any], query: str, limit: int = 6) -> dict[str, Any]:
     entries = load_raw_entries(config)
     articles = load_absorbed_articles(config)
@@ -1015,14 +1069,9 @@ def answer_query(config: dict[str, Any], query: str, limit: int = 6) -> dict[str
         except Exception:
             pass
 
-    lines = [
-        f"Best matches for '{query}':",
-    ]
-    for item in contextual_sources:
-        lines.append(f"- {item['title']} ({item['kind']}): {item['excerpt']}")
     return {
         "mode": "fallback",
-        "answer": "\n".join(lines),
+        "answer": fallback_answer_from_sources(query, contextual_sources),
         "sources": results[:limit],
     }
 
@@ -2128,7 +2177,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         </section>
         <section class="card">
           <p class="meta">Answer</p>
-          <div class="answer-panel" data-chat-answer>Ask a question to get a synthesis grounded in your local wiki.</div>
+          <div class="answer-panel" data-chat-answer>Ask a question to get a synthesis grounded in your wiki corpus.</div>
         </section>
         <section class="card">
           <p class="meta">Sources</p>
@@ -2146,7 +2195,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         </section>
         <section class="card">
           <h2>How it works</h2>
-          <p class="muted">This route calls the local wiki server, ranks relevant notes and absorbed articles, and answers only from that retrieved context.</p>
+          <p class="muted">This route calls the wiki API, ranks relevant notes and absorbed articles, and answers only from that retrieved context.</p>
         </section>
       </aside>
     </div>
@@ -2197,7 +2246,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
       clearButton.addEventListener('click', () => {
         const textarea = chatForm.querySelector('textarea[name="query"]');
         textarea.value = '';
-        answerBox.textContent = 'Ask a question to get a synthesis grounded in your local wiki.';
+        answerBox.textContent = 'Ask a question to get a synthesis grounded in your wiki corpus.';
         sourceBox.innerHTML = '';
       });
     }

@@ -21,6 +21,7 @@ python3 -m personal_wiki.cli all --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli query "voice journal architecture"
 python3 -m personal_wiki.cli ask "What themes keep repeating in my product notes?"
 python3 -m personal_wiki.cli serve --port 4010
+python3 -m personal_wiki.cli bundle-hosted --config personal_wiki/config.local.json --output /tmp/personal-wiki-ui-deploy
 ```
 
 When the local server is running, the generated site now includes:
@@ -31,6 +32,40 @@ When the local server is running, the generated site now includes:
 - `/bookmarks/insights/index.html`: precomputed bookmark analytics for authors, domains, languages, and time windows
 - `/articles/index.html`: absorbed article archive
 - `/chat/index.html`: chat-with-your-wiki page backed by `POST /api/chat`
+
+## Hosted private deployment
+
+If you want the actual wiki UI hosted on Vercel without committing your private corpus into GitHub:
+
+1. Refresh the local wiki build:
+
+```bash
+python3 -m personal_wiki.cli all --config personal_wiki/config.local.json
+```
+
+2. Generate a hosted deploy bundle from your local corpus:
+
+```bash
+python3 -m personal_wiki.cli bundle-hosted \
+  --config personal_wiki/config.local.json \
+  --output /tmp/personal-wiki-ui-deploy \
+  --vercel-link-dir personal-wiki
+```
+
+3. Deploy that bundle directly to your private Vercel project:
+
+```bash
+vercel deploy /tmp/personal-wiki-ui-deploy --prod --scope your-team --yes --force --archive=tgz
+```
+
+The hosted bundle includes:
+
+- the real generated wiki UI from `personal_wiki_workspace/site`
+- `query-corpus.json` for hosted retrieval
+- `api/chat.mjs` so hosted `Ask` works too
+- `vercel.json` that packages the query corpus with the serverless function
+
+If the bundle contains your real notes and bookmarks, keep Vercel Authentication enabled on the project unless you explicitly want that corpus public.
 
 ## Source Model
 

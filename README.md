@@ -9,7 +9,7 @@ The project does four main things:
 3. Optionally ingests X bookmarks from `~/.ft-bookmarks/bookmarks.jsonl`.
 4. Synthesizes recurring notes into higher-level concept articles through an `absorb` phase.
 5. Builds a semantic side index for local notes and articles when embeddings are available.
-6. Builds a searchable local site with browse, sources, graph, article, chat, bookmark, bookmark-analytics, and optional topic-sub-wiki views.
+6. Builds a searchable local companion app with browse, capture, graph, article, chat, bookmark, bookmark-analytics, and optional topic-sub-wiki views.
 
 ## Install
 
@@ -48,7 +48,7 @@ The generated site includes:
 
 - `/index.html`
 - `/browse/index.html`
-- `/sources/index.html`
+- `/sources/index.html` as the local `Capture` surface for quick notes, pasted excerpts, file uploads, and URLs
 - `/graph/index.html`
 - `/bookmarks/index.html`
 - `/bookmarks/insights/index.html`
@@ -62,8 +62,10 @@ If you want to host the actual wiki UI privately on Vercel without committing yo
 
 1. Write notes in Obsidian.
 2. Run `python3 -m personal_wiki.cli open --config personal_wiki/config.local.json`.
-3. Use the local browser UI for `Ask`, `Browse`, and `Add Docs`.
-4. Use `Add Docs` only for PDFs, files, or URLs that do not already live in Obsidian.
-5. Treat the hosted Vercel URL as the read-only version for browsing and asking, not the place where you ingest new files.
+3. Use the local browser UI for `Ask`, `Browse`, and `Capture`.
+4. Use `Capture` for quick notes, pasted excerpts, PDFs, files, or URLs that do not already live in Obsidian.
+5. Captures are organized in the vault as:
+   `raw/notes/` for quick notes, `raw/articles/` for clipped web pages, and `raw/inbox/` for miscellaneous files.
+6. Treat the hosted Vercel URL as the read-only version for browsing and asking, not the place where you ingest new files.
 
 More detailed package notes live in `personal_wiki/README.md`.

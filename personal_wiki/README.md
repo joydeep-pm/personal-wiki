@@ -38,7 +38,7 @@ When the local server is running, the generated site now includes:
 
 - `/index.html`: the main wiki home
 - `/browse/index.html`: a client-side library browser for notes, articles, and imported bookmarks
-- `/sources/index.html`: source inventory, add-log view, and recent imported documents
+- `/sources/index.html`: the `Capture` page for quick notes, pasted excerpts, uploads, URLs, and recent inbox activity
 - `/graph/index.html`: graph explorer for explicit links, absorbed edges, and related-page inference
 - `/bookmarks/index.html`: a dedicated X/Twitter bookmark view
 - `/bookmarks/insights/index.html`: precomputed bookmark analytics for authors, domains, languages, and time windows
@@ -51,8 +51,9 @@ When the local server is running, the generated site now includes:
 1. Keep Obsidian as the authoring surface.
 2. Run `python3 -m personal_wiki.cli open --config personal_wiki/config.local.json` when you want the latest wiki locally.
 3. Use `Ask`, `Browse`, and `Articles` for reading and synthesis.
-4. Use `Add Docs` only for files or URLs that are outside your Obsidian vault.
-5. Treat the hosted Vercel deployment as the read-only version.
+4. Use `Capture` when you want to add quick notes, pasted excerpts, files, or URLs into the same Obsidian-backed vault structure.
+5. The raw layer is organized as `raw/notes/` for quick captures, `raw/articles/` for clipped web pages, and `raw/inbox/` for miscellaneous files.
+6. Treat the hosted Vercel deployment as the read-only version.
 
 ## Hosted private deployment
 
@@ -100,11 +101,12 @@ If the bundle contains your real notes and bookmarks, keep Vercel Authentication
 
 ## Document inbox
 
-- `python3 -m personal_wiki.cli add <path-or-url>` copies a local file or fetches a URL into the inbox and writes a `.meta.json` sidecar.
+- `python3 -m personal_wiki.cli add <path-or-url>` routes captures by type: quick notes go to `raw/notes/`, clipped HTML pages go to `raw/articles/`, and miscellaneous files go to `raw/inbox/`.
 - Supported extracted types are markdown, text, HTML, PDF, and DOCX. Unknown `text/*` files are also ingested as plain text.
 - `add` rebuilds ingest + site by default, and `--with-absorb` also reruns article synthesis.
 - Imported documents show up in search, Browse, Sources, and the Graph view, and they participate in linked-document suggestions.
-- The local Sources page now includes a UI form for file upload or URL ingest via the local `serve` API.
+- HTML URL capture now writes a clipper-style markdown note with source metadata into `raw/articles/`.
+- The local Capture page now includes a UI form for quick notes, pasted excerpts, file upload, and URL ingest via the local `serve` API.
 
 ## Semantic retrieval
 

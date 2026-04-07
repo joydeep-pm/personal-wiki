@@ -371,6 +371,24 @@ def document_inbox_source(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def vault_capture_dir(config: dict[str, Any], kind: str) -> Path:
+    paths = workspace_paths(config)
+    vault_raw_dir = paths.get("vault_raw_dir")
+    if vault_raw_dir is None:
+        fallback = paths["inbox_dir"]
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+    folder_map = {
+        "note": vault_raw_dir / "notes",
+        "article": vault_raw_dir / "articles",
+        "file": vault_raw_dir / "inbox",
+    }
+    target = folder_map.get(kind, vault_raw_dir / "inbox")
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def write_if_missing(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
@@ -390,7 +408,9 @@ def obsidian_schema_markdown(config: dict[str, Any]) -> str:
         Write notes directly in Obsidian. Use the AI to compile, link, query, and maintain the wiki.
 
         ## Directory Structure
-        - `raw/` — read-only source material added by the user
+        - `raw/notes/` — quick notes and captured thoughts
+        - `raw/articles/` — clipped web pages and copied articles
+        - `raw/inbox/` — PDFs, exports, attachments, and miscellaneous files
         - `wiki/index.md` — master index for the compiled wiki
         - `wiki/log.md` — append-only operations log
         - `wiki/concepts/` — one page per major concept
@@ -436,6 +456,7 @@ def ensure_obsidian_scaffold(config: dict[str, Any]) -> dict[str, str]:
     assert raw_dir is not None and wiki_dir is not None and templates_dir is not None and schema_path is not None
 
     for directory in [
+        raw_dir / "notes",
         raw_dir / "articles",
         raw_dir / "papers",
         raw_dir / "repos",
@@ -472,6 +493,22 @@ def ensure_obsidian_scaffold(config: dict[str, Any]) -> dict[str, str]:
             ---
 
             {{content}}
+            """
+        ),
+    )
+    write_if_missing(
+        templates_dir / "quick-note-template.md",
+        textwrap.dedent(
+            """\
+            ---
+            title: ""
+            tags: []
+            aliases: []
+            date: ""
+            captured_via: local-ui
+            source_kind: capture
+            ---
+
             """
         ),
     )
@@ -808,6 +845,39 @@ def html_to_text(text: str) -> tuple[str | None, str]:
     stripped = re.sub(r"<[^>]+>", " ", text)
     cleaned = re.sub(r"\s+", " ", unescape(stripped)).strip()
     return title, cleaned
+
+
+def html_metadata(text: str) -> dict[str, str]:
+    metadata: dict[str, str] = {}
+    if BeautifulSoup is not None:
+        try:
+            soup = BeautifulSoup(text, "html.parser")
+        except Exception:
+            soup = None
+        if soup is not None:
+            selectors = {
+                "author": [
+                    ("meta", {"name": "author"}),
+                    ("meta", {"property": "article:author"}),
+                    ("meta", {"property": "og:article:author"}),
+                ],
+                "published": [
+                    ("meta", {"property": "article:published_time"}),
+                    ("meta", {"name": "publish-date"}),
+                    ("meta", {"name": "date"}),
+                    ("meta", {"name": "article:published_time"}),
+                ],
+            }
+            for key, rules in selectors.items():
+                for tag_name, attrs in rules:
+                    tag = soup.find(tag_name, attrs=attrs)
+                    value = ""
+                    if tag is not None:
+                        value = str(tag.get("content") or tag.get("value") or "").strip()
+                    if value:
+                        metadata[key] = value
+                        break
+    return metadata
 
 
 def pdf_to_text(path: Path) -> str:
@@ -1148,6 +1218,19 @@ def fetch_url_to_inbox(target: str, destination_dir: Path) -> tuple[Path, dict[s
     return destination, {"original_url": target, "content_type": content_type}
 
 
+def fetch_url_capture(target: str) -> dict[str, Any]:
+    request = urllib.request.Request(target, headers={"User-Agent": "personal-wiki/1.0"})
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+        payload = response.read()
+        content_type = response.headers.get_content_type()
+        final_url = response.geturl()
+    return {
+        "payload": payload,
+        "content_type": content_type,
+        "url": final_url or target,
+    }
+
+
 def append_add_log(config: dict[str, Any], payload: dict[str, Any]) -> None:
     paths = workspace_paths(config)
     log_path = paths["add_log_path"]
@@ -1185,36 +1268,77 @@ def add_document(
     aliases: list[str] | None = None,
 ) -> dict[str, Any]:
     paths = workspace_paths(config)
-    inbox_dir = paths["inbox_dir"]
-    inbox_dir.mkdir(parents=True, exist_ok=True)
     imported_at = datetime.now().isoformat(timespec="seconds")
 
     source_meta: dict[str, Any]
     if is_url(target):
-        saved_path, source_meta = fetch_url_to_inbox(target, inbox_dir)
-        source_kind = "url"
-        original_source = target
+        capture = fetch_url_capture(target)
+        content_type = str(capture.get("content_type") or "")
+        original_source = str(capture.get("url") or target)
+        payload = capture.get("payload") or b""
+        if content_type == "text/html":
+            html_text = payload.decode("utf-8", errors="ignore")
+            title_guess, extracted_text = html_to_text(html_text)
+            metadata = html_metadata(html_text)
+            article_dir = vault_capture_dir(config, "article")
+            inferred_title = title or title_guess or Path(urlparse(original_source).path).stem or "web-clip"
+            saved_path = unique_destination_path(article_dir, f"{slugify(inferred_title)}.md")
+            frontmatter = {
+                "title": inferred_title,
+                "source": original_source,
+                "author": metadata.get("author") or "",
+                "published": metadata.get("published") or "",
+                "clipped": imported_at,
+                "tags": sorted(set((tags or []) + ["raw"])),
+                "type": "article",
+                "status": "raw",
+                "aliases": aliases or [],
+            }
+            serialized = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+            saved_path.write_text(f"---\n{serialized}\n---\n\n{extracted_text.strip()}\n", encoding="utf-8")
+            source_kind = "url-clip"
+            source_meta = {"content_type": content_type}
+        else:
+            inbox_dir = vault_capture_dir(config, "file")
+            parsed = urlparse(original_source)
+            file_name = Path(parsed.path).name
+            guessed_ext = Path(file_name).suffix.lower()
+            if not guessed_ext:
+                if content_type == "application/pdf":
+                    guessed_ext = ".pdf"
+                elif content_type.startswith("text/"):
+                    guessed_ext = ".txt"
+                else:
+                    guessed_ext = ".bin"
+            if not file_name:
+                file_name = f"{slugify(parsed.netloc + '-' + (Path(parsed.path).stem or 'document'))}{guessed_ext}"
+            saved_path = unique_destination_path(inbox_dir, file_name)
+            saved_path.write_bytes(payload)
+            source_kind = "url"
+            source_meta = {"original_url": original_source, "content_type": content_type}
     else:
         origin_path = Path(target).expanduser().resolve()
         if not origin_path.exists() or not origin_path.is_file():
             raise FileNotFoundError(f"Document not found: {target}")
+        inbox_dir = vault_capture_dir(config, "file")
         saved_path = unique_destination_path(inbox_dir, origin_path.name)
         shutil.copy2(origin_path, saved_path)
         source_kind = "file"
         original_source = str(origin_path)
         source_meta = {}
 
-    sidecar = {
-        "title": title,
-        "tags": tags or [],
-        "aliases": aliases or [],
-        "imported_at": imported_at,
-        "source_kind": source_kind,
-        "original_source": original_source,
-        **source_meta,
-    }
-    sidecar = {key: value for key, value in sidecar.items() if value not in (None, [], "")}
-    Path(f"{saved_path}.meta.json").write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
+    if saved_path.suffix.lower() != ".md" or source_kind in {"file", "url"}:
+        sidecar = {
+            "title": title,
+            "tags": tags or [],
+            "aliases": aliases or [],
+            "imported_at": imported_at,
+            "source_kind": source_kind,
+            "original_source": original_source,
+            **source_meta,
+        }
+        sidecar = {key: value for key, value in sidecar.items() if value not in (None, [], "")}
+        Path(f"{saved_path}.meta.json").write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
     append_add_log(
         config,
         {
@@ -1244,8 +1368,7 @@ def add_uploaded_document(
     tags: list[str] | None = None,
     aliases: list[str] | None = None,
 ) -> dict[str, Any]:
-    paths = workspace_paths(config)
-    inbox_dir = paths["inbox_dir"]
+    inbox_dir = vault_capture_dir(config, "file")
     inbox_dir.mkdir(parents=True, exist_ok=True)
     imported_at = datetime.now().isoformat(timespec="seconds")
     destination = unique_destination_path(inbox_dir, filename or "upload.bin")
@@ -1276,6 +1399,54 @@ def add_uploaded_document(
         "sidecar_path": f"{destination}.meta.json",
         "source_kind": "upload",
         "original_source": filename or "uploaded-file",
+        "imported_at": imported_at,
+    }
+
+
+def add_captured_note(
+    config: dict[str, Any],
+    content: str,
+    *,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    body = str(content or "").strip()
+    if not body:
+        raise ValueError("content is required")
+
+    notes_dir = vault_capture_dir(config, "note")
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    imported_at = datetime.now().isoformat(timespec="seconds")
+
+    inferred_title = title or extract_title({}, body, f"capture-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    destination = unique_destination_path(notes_dir, f"{slugify(inferred_title) or 'capture'}.md")
+    frontmatter = {
+        "title": inferred_title,
+        "tags": tags or [],
+        "aliases": aliases or [],
+        "date": imported_at,
+        "captured_via": "local-ui",
+        "source_kind": "capture",
+    }
+    serialized = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+    destination.write_text(f"---\n{serialized}\n---\n\n{body}\n", encoding="utf-8")
+
+    append_add_log(
+        config,
+        {
+            "imported_at": imported_at,
+            "saved_path": str(destination),
+            "source_kind": "capture",
+            "original_source": "local-ui",
+            "title": inferred_title,
+            "tags": tags or [],
+        },
+    )
+    return {
+        "saved_path": str(destination),
+        "source_kind": "capture",
+        "original_source": "local-ui",
         "imported_at": imported_at,
     }
 
@@ -2876,116 +3047,420 @@ def graph_payload(
 
 def html_shell(title: str, body: str, *, search_path: str = "/search-index.json") -> str:
     css = """
-    @import url('https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&family=Space+Grotesk:wght@400;500;700&display=swap');
-    :root { color-scheme: light; --surface: #fcf8f9; --surface-low: #f6f3f4; --surface-high: #e5e2e3; --panel: #fbf7f8; --ink: #1b1b1c; --muted: #62656d; --line: #c5c6cd; --line-strong: #8f939e; --navy: #051125; --navy-2: #1b263b; --rust: #944925; --brass: #f7bd48; --shadow: none; }
+    @import url('https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
+    :root {
+      color-scheme: light;
+      --paper: #f5f1e8;
+      --paper-2: #efe7da;
+      --panel: rgba(252, 249, 243, 0.88);
+      --panel-strong: rgba(255, 253, 249, 0.94);
+      --line: #d6cbb8;
+      --line-strong: #b8a88f;
+      --ink: #2c241d;
+      --muted: #66584b;
+      --subtle: #8a7a69;
+      --accent: #1f4c5c;
+      --accent-soft: rgba(31, 76, 92, 0.08);
+      --rust: #b66a3c;
+      --rust-soft: rgba(182, 106, 60, 0.08);
+      --success: #2f6b4f;
+      --shadow: 0 18px 40px rgba(44, 36, 29, 0.06);
+    }
     * { box-sizing: border-box; }
-    html { background: var(--surface-low); }
-    body { margin: 0; color: var(--ink); background:
-      linear-gradient(to right, rgba(197,198,205,0.22) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(197,198,205,0.16) 1px, transparent 1px),
-      linear-gradient(180deg, var(--surface) 0%, var(--surface-low) 100%);
-      background-size: 32px 32px, 32px 32px, 100% 100%;
-      font-family: "Newsreader", Georgia, serif; }
-    body::before { content: ""; position: fixed; inset: 0; pointer-events: none; background:
-      linear-gradient(90deg, transparent 0 calc(100% - 1px), rgba(197,198,205,0.22) calc(100% - 1px)),
-      linear-gradient(180deg, transparent 0 calc(100% - 1px), rgba(197,198,205,0.18) calc(100% - 1px)); opacity: 0.5; }
-    a { color: var(--rust); }
-    p, li { line-height: 1.6; }
-    .shell { width: min(1320px, calc(100vw - 36px)); margin: 0 auto; padding: 20px 0 56px; }
-    .topbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(360px, 460px); gap: 18px; align-items: start; margin-bottom: 20px; border: 1px solid var(--line); background: rgba(252,248,249,0.94); }
-    .brand { text-decoration: none; color: var(--ink); display: block; padding: 22px 22px 18px; border-right: 1px solid var(--line); position: relative; }
-    .brand::before { content: "STRATEGIC MAP"; display: inline-block; margin-bottom: 14px; padding: 4px 8px; border: 1px solid var(--line); font: 600 11px/1 "Space Grotesk", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; color: var(--navy); background: var(--surface-low); }
-    .brand h1 { margin: 0; font-size: clamp(1.8rem, 3vw, 2.8rem); line-height: 0.95; letter-spacing: -0.03em; }
-    .brand p { margin: 10px 0 0; max-width: 52ch; color: var(--muted); font-size: 0.98rem; }
-    .top-actions { display: grid; gap: 0; min-width: 0; }
-    .nav { display: flex; flex-wrap: wrap; gap: 0; border-bottom: 1px solid var(--line); }
-    .nav a { text-decoration: none; color: var(--muted); font: 600 0.78rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.1em; text-transform: uppercase; padding: 16px 14px 14px; border-left: 1px solid var(--line); background: var(--surface-low); }
-    .nav a:first-child { border-left: 0; }
-    .nav a:hover { color: var(--ink); background: #ffffff; }
-    .search { width: 100%; padding: 16px 18px; border: 0; border-bottom: 1px solid var(--line); background: transparent; font: 500 0.94rem/1.2 "Space Grotesk", sans-serif; color: var(--ink); }
-    .search::placeholder { color: #7e828c; text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.76rem; }
-    .grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 18px; }
-    .wide-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(320px, 0.75fr); gap: 18px; }
-    .card { position: relative; background: rgba(251,247,248,0.96); border: 1px solid var(--line); padding: 20px; box-shadow: none; border-radius: 0; overflow: hidden; }
-    .card::before { content: ""; position: absolute; inset: 0 auto auto 0; width: 100%; height: 36px; border-bottom: 1px solid rgba(197,198,205,0.55); background: linear-gradient(180deg, rgba(229,226,227,0.68), rgba(246,243,244,0)); pointer-events: none; }
-    .card > * { position: relative; }
-    .hero { min-height: 220px; background:
-      linear-gradient(135deg, rgba(5,17,37,0.03), transparent 55%),
-      linear-gradient(180deg, rgba(247,189,72,0.08), transparent 38%),
-      rgba(251,247,248,0.98); }
-    .hero::after { content: ""; position: absolute; right: -1px; top: -1px; width: 120px; height: 120px; border-left: 1px solid rgba(197,198,205,0.42); border-bottom: 1px solid rgba(197,198,205,0.42); background:
-      linear-gradient(135deg, rgba(148,73,37,0.1), transparent 60%); }
-    .meta, .meta a { color: var(--muted); font: 500 0.78rem/1.45 "Space Grotesk", sans-serif; letter-spacing: 0.06em; text-transform: uppercase; }
-    .chip-list { display: flex; flex-wrap: wrap; gap: 8px; }
-    .chip { display: inline-flex; align-items: center; padding: 6px 9px; border: 1px solid var(--line); background: var(--surface-low); color: var(--navy); text-decoration: none; font: 500 0.76rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.08em; text-transform: uppercase; }
-    .list { display: grid; gap: 10px; }
-    .list a { text-decoration: none; }
-    .entry-link { display: block; padding: 14px; border: 1px solid var(--line); background: #fffdfd; color: var(--ink); transition: background 120ms ease, border-color 120ms ease; border-radius: 0; }
-    .entry-link:hover { background: var(--surface-low); border-color: var(--navy-2); }
-    .entry-link strong { display: block; margin-bottom: 5px; font-size: 1rem; }
-    .muted { color: var(--muted); }
-    .kicker { display: inline-flex; align-items: center; gap: 10px; padding: 5px 8px; border: 1px solid var(--line); background: var(--surface-low); color: var(--navy); font: 700 0.72rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; }
-    .stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-    .stat { padding: 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
-    .stat strong { display: block; margin-bottom: 4px; font-size: 1.5rem; line-height: 1; }
-    h1, h2, h3 { line-height: 1.02; margin-top: 0; }
-    h1 { letter-spacing: -0.035em; font-size: clamp(2rem, 3.1vw, 3.6rem); margin-bottom: 12px; }
-    h2 { font-size: clamp(1.25rem, 1.6vw, 1.7rem); margin-bottom: 10px; }
-    h3 { font-size: 1.05rem; margin-bottom: 8px; }
-    hr { border: 0; border-top: 1px solid var(--line); }
-    pre { overflow: auto; padding: 14px; border: 1px solid var(--line); background: var(--navy); color: #f6f3f4; border-radius: 0; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .search-results { margin-top: 0; display: grid; gap: 0; border-left: 1px solid var(--line); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+    html { background: var(--paper); }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top left, rgba(182, 106, 60, 0.08), transparent 28%),
+        linear-gradient(180deg, #f8f3ea 0%, var(--paper) 100%);
+      font-family: "Newsreader", Georgia, serif;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background:
+        linear-gradient(to right, rgba(214, 203, 184, 0.22) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(214, 203, 184, 0.16) 1px, transparent 1px);
+      background-size: 32px 32px;
+      mask-image: linear-gradient(180deg, rgba(0,0,0,0.32), transparent 72%);
+    }
+    a { color: var(--accent); }
+    p, li { line-height: 1.65; }
+    code, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .shell { width: min(1460px, calc(100vw - 32px)); margin: 0 auto; padding: 18px 0 32px; }
+    .workspace { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 22px; align-items: start; }
+    .rail {
+      position: sticky;
+      top: 18px;
+      display: grid;
+      gap: 16px;
+      padding: 18px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(12px);
+    }
+    .stage { min-width: 0; display: grid; gap: 18px; }
+    .brand {
+      text-decoration: none;
+      color: var(--ink);
+      display: block;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand::before {
+      content: "Joybrain Companion";
+      display: inline-block;
+      margin-bottom: 12px;
+      padding: 4px 9px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.55);
+      color: var(--subtle);
+      font: 700 11px/1 "Instrument Sans", sans-serif;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: clamp(2rem, 2.8vw, 3rem);
+      line-height: 0.95;
+      letter-spacing: -0.04em;
+    }
+    .brand p {
+      margin: 12px 0 0;
+      color: var(--muted);
+      font: 500 0.97rem/1.5 "Instrument Sans", sans-serif;
+    }
+    .rail-card {
+      padding: 14px 0 0;
+      border-top: 1px solid var(--line);
+    }
+    .rail-card:first-of-type {
+      padding-top: 0;
+      border-top: 0;
+    }
+    .nav {
+      display: grid;
+      gap: 6px;
+    }
+    .nav a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      text-decoration: none;
+      color: var(--muted);
+      padding: 10px 12px;
+      border: 1px solid transparent;
+      background: transparent;
+      font: 600 0.84rem/1 "Instrument Sans", sans-serif;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      transition: 120ms ease;
+    }
+    .nav a::after {
+      content: "→";
+      opacity: 0;
+      transform: translateX(-4px);
+      transition: 120ms ease;
+    }
+    .nav a:hover {
+      color: var(--ink);
+      border-color: var(--line);
+      background: rgba(255, 255, 255, 0.56);
+    }
+    .nav a:hover::after {
+      opacity: 1;
+      transform: translateX(0);
+    }
+    .search-wrap {
+      display: grid;
+      gap: 8px;
+    }
+    .search {
+      width: 100%;
+      padding: 14px 14px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.6);
+      color: var(--ink);
+      font: 500 0.94rem/1.25 "Instrument Sans", sans-serif;
+    }
+    .search::placeholder {
+      color: var(--subtle);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      font-size: 0.76rem;
+    }
+    .search-results {
+      display: grid;
+      gap: 8px;
+      max-height: 320px;
+      overflow: auto;
+    }
     .search-results.hidden { display: none; }
-    .section-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
-    .eyebrow { font: 700 0.72rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.14em; text-transform: uppercase; color: var(--navy); }
-    .content-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-    .mini-card { padding: 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
-    .mini-card strong { display: block; margin-bottom: 5px; }
-    .hero-actions, .button-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
-    .data-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
-    .metric-card { padding: 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; position: relative; }
-    .metric-card::after { content: ""; position: absolute; top: -1px; right: -1px; width: 24px; height: 24px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); background: rgba(247,189,72,0.18); }
-    .metric-card strong { display: block; font-size: 1.6rem; margin-bottom: 6px; line-height: 1; }
-    .bar-list { display: grid; gap: 10px; }
-    .bar-row { display: grid; gap: 10px; grid-template-columns: minmax(140px, 1.1fr) minmax(0, 3fr) auto; align-items: center; }
-    .bar-label { font: 500 0.82rem/1.25 "Space Grotesk", sans-serif; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; letter-spacing: 0.06em; }
-    .bar-track { position: relative; height: 12px; background: var(--surface-high); overflow: hidden; border: 1px solid var(--line); border-radius: 0; }
-    .bar-fill { position: absolute; inset: 0 auto 0 0; background: linear-gradient(90deg, var(--navy), var(--rust)); }
-    .bar-value { font: 700 0.78rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.08em; color: var(--muted); }
-    .timeline-list { display: grid; gap: 8px; }
-    .timeline-item { display: flex; justify-content: space-between; gap: 14px; padding: 12px 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
-    .callout { padding: 16px 18px; border: 1px solid var(--line-strong); background:
-      linear-gradient(180deg, rgba(247,189,72,0.12), rgba(251,247,248,0.96)); border-radius: 0; }
-    .filter-bar { display: grid; gap: 10px; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); margin-bottom: 16px; }
-    .filter-input, .filter-select, .chat-input { width: 100%; padding: 14px 12px; border: 1px solid var(--line); border-radius: 0; background: #fffdfd; font: 500 0.94rem/1.35 "Space Grotesk", sans-serif; color: var(--ink); }
+    .workspace-note {
+      color: var(--subtle);
+      font: 500 0.82rem/1.5 "Instrument Sans", sans-serif;
+    }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 18px; }
+    .wide-grid { display: grid; grid-template-columns: minmax(0, 1.18fr) minmax(300px, 0.82fr); gap: 18px; }
+    .split-panels { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.12fr) minmax(300px, 0.88fr); }
+    .card {
+      position: relative;
+      background: var(--panel-strong);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow);
+      padding: 22px;
+      overflow: hidden;
+    }
+    .card::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto auto 0;
+      width: 100%;
+      height: 42px;
+      background: linear-gradient(180deg, rgba(31, 76, 92, 0.06), transparent);
+      border-bottom: 1px solid rgba(214, 203, 184, 0.68);
+      pointer-events: none;
+    }
+    .card > * { position: relative; }
+    .hero {
+      min-height: 220px;
+      background:
+        radial-gradient(circle at top right, rgba(31, 76, 92, 0.1), transparent 32%),
+        linear-gradient(180deg, rgba(182, 106, 60, 0.06), transparent 38%),
+        var(--panel-strong);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      right: -1px;
+      top: -1px;
+      width: 110px;
+      height: 110px;
+      border-left: 1px solid rgba(214, 203, 184, 0.72);
+      border-bottom: 1px solid rgba(214, 203, 184, 0.72);
+      background: linear-gradient(135deg, rgba(182, 106, 60, 0.12), transparent 62%);
+    }
+    .meta, .meta a, .eyebrow, .pill, .kicker {
+      font-family: "Instrument Sans", sans-serif;
+    }
+    .meta, .meta a {
+      color: var(--subtle);
+      font-size: 0.78rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      line-height: 1.45;
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 9px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.56);
+      color: var(--accent);
+      font-size: 0.72rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      font-weight: 700;
+    }
+    h1, h2, h3 {
+      margin-top: 0;
+      line-height: 1.02;
+      letter-spacing: -0.03em;
+    }
+    h1 { font-size: clamp(2.3rem, 4vw, 4.35rem); margin-bottom: 12px; }
+    h2 { font-size: clamp(1.35rem, 1.75vw, 1.9rem); margin-bottom: 10px; }
+    h3 { font-size: 1.12rem; margin-bottom: 8px; }
+    article.card h1 + .muted { font-size: 1.08rem; max-width: 58ch; }
+    .muted {
+      color: var(--muted);
+      font-family: "Instrument Sans", sans-serif;
+    }
+    .list, .source-grid, .results-grid, .starter-list, .chat-shell, .bar-list, .timeline-list, .key-value-list {
+      display: grid;
+      gap: 10px;
+    }
+    .list a { text-decoration: none; }
+    .entry-link, .mini-card, .stat, .metric-card, .timeline-item, .key-value, .step-card {
+      background: rgba(255, 255, 255, 0.68);
+      border: 1px solid var(--line);
+      transition: 120ms ease;
+    }
+    .entry-link {
+      display: block;
+      padding: 14px;
+      color: var(--ink);
+    }
+    .entry-link:hover {
+      transform: translateY(-1px);
+      border-color: var(--line-strong);
+      background: #fffdfa;
+    }
+    .entry-link strong { display: block; margin-bottom: 5px; font-size: 1.02rem; }
+    .chip-list { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip, .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 9px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.52);
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 0.74rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+    .section-heading {
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+    }
+    .eyebrow {
+      color: var(--subtle);
+      font-size: 0.72rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      font-weight: 700;
+    }
+    .content-grid, .data-grid, .step-grid, .stat-grid {
+      display: grid;
+      gap: 10px;
+    }
+    .content-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .data-grid { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+    .step-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .mini-card, .stat, .metric-card, .step-card, .timeline-item, .key-value { padding: 14px; }
+    .metric-card strong, .stat strong {
+      display: block;
+      font-size: 1.55rem;
+      line-height: 1;
+      margin-bottom: 6px;
+    }
+    .metric-card::after {
+      content: "";
+      position: absolute;
+      top: -1px;
+      right: -1px;
+      width: 30px;
+      height: 30px;
+      border-left: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      background: var(--rust-soft);
+    }
+    .bar-row {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: minmax(140px, 1.1fr) minmax(0, 3fr) auto;
+      align-items: center;
+    }
+    .bar-label, .bar-value, .step-card strong {
+      font-family: "Instrument Sans", sans-serif;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    .bar-label {
+      color: var(--ink);
+      font-size: 0.8rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .bar-track {
+      position: relative;
+      height: 12px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      background: var(--paper-2);
+    }
+    .bar-fill {
+      position: absolute;
+      inset: 0 auto 0 0;
+      background: linear-gradient(90deg, var(--accent), var(--rust));
+    }
+    .bar-value { color: var(--subtle); font-size: 0.76rem; font-weight: 700; }
+    .button-row, .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    .button {
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #f9f5ef;
+      padding: 12px 14px;
+      cursor: pointer;
+      font: 700 0.78rem/1 "Instrument Sans", sans-serif;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+    .button.secondary {
+      background: transparent;
+      color: var(--ink);
+      border-color: var(--line-strong);
+    }
+    .button:hover { filter: brightness(1.03); }
+    .filter-bar {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
+      margin-bottom: 16px;
+    }
+    .filter-input, .filter-select, .chat-input {
+      width: 100%;
+      padding: 14px 12px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.72);
+      color: var(--ink);
+      font: 500 0.94rem/1.35 "Instrument Sans", sans-serif;
+    }
     .chat-input { min-height: 132px; resize: vertical; }
-    .results-grid { display: grid; gap: 10px; }
-    .result-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-    .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; background: var(--surface-low); color: var(--navy); font: 600 0.72rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.08em; text-transform: uppercase; border: 1px solid var(--line); border-radius: 0; }
-    .bookmark-highlight { background:
-      linear-gradient(180deg, rgba(148,73,37,0.05), rgba(255,253,253,1)); }
-    .split-panels { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 0.8fr); }
-    .empty-state { padding: 18px; border: 1px dashed var(--line-strong); background: rgba(255,253,253,0.86); color: var(--muted); border-radius: 0; font: 500 0.92rem/1.45 "Space Grotesk", sans-serif; }
-    .chat-shell { display: grid; gap: 16px; }
-    .button { border: 1px solid var(--navy); padding: 12px 14px; background: var(--navy); color: #f6f3f4; font: 700 0.78rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.12em; text-transform: uppercase; cursor: pointer; border-radius: 0; }
-    .button.secondary { background: transparent; color: var(--ink); border: 1px solid var(--line-strong); }
-    .answer-panel { white-space: pre-wrap; line-height: 1.6; }
-    .source-grid { display: grid; gap: 10px; }
-    .starter-list { display: grid; gap: 10px; }
-    .starter { padding: 12px 14px; border: 1px dashed var(--line-strong); background: var(--surface-low); cursor: pointer; text-align: left; font: 500 0.9rem/1.4 "Space Grotesk", sans-serif; color: var(--ink); border-radius: 0; }
-    .key-value-list { display: grid; gap: 8px; }
-    .key-value { display: flex; justify-content: space-between; gap: 18px; padding: 12px 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
-    .step-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-    .step-card { padding: 16px; border: 1px solid var(--line); background: #fffdfd; }
-    .step-card strong { display: block; margin-bottom: 8px; font: 700 0.8rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.1em; text-transform: uppercase; color: var(--navy); }
-    .command-block { margin-top: 10px; padding: 12px 14px; border: 1px solid var(--line); background: var(--navy); color: #f6f3f4; font: 500 0.84rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
-    .mode-banner { padding: 14px 16px; border: 1px solid var(--line-strong); background: linear-gradient(180deg, rgba(247,189,72,0.14), rgba(251,247,248,0.96)); }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .topbar .search-results .entry-link { border-left: 0; border-right: 0; }
-    article.card h1 + .muted { font-size: 1.05rem; max-width: 58ch; }
-    @media (max-width: 980px) { .topbar, .grid, .wide-grid, .split-panels, .filter-bar { grid-template-columns: 1fr; } .brand { border-right: 0; border-bottom: 1px solid var(--line); } .nav { border-top: 1px solid var(--line); } .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    @media (max-width: 720px) { .shell { width: min(100vw - 20px, 1320px); } .stat-grid { grid-template-columns: 1fr; } .nav a { flex: 1 1 auto; text-align: center; } h1 { font-size: 2.1rem; } }
+    .callout, .mode-banner, .empty-state {
+      padding: 16px 18px;
+      border: 1px solid var(--line-strong);
+      background: linear-gradient(180deg, rgba(31, 76, 92, 0.05), rgba(255, 252, 247, 0.96));
+      font-family: "Instrument Sans", sans-serif;
+    }
+    .command-block, pre {
+      margin-top: 10px;
+      padding: 12px 14px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border: 1px solid #274958;
+      background: #243943;
+      color: #f8f3eb;
+      font: 500 0.82rem/1.55 "JetBrains Mono", monospace;
+    }
+    .timeline-item, .key-value { display: flex; justify-content: space-between; gap: 14px; }
+    .answer-panel { white-space: pre-wrap; line-height: 1.68; }
+    .starter {
+      padding: 12px 14px;
+      border: 1px dashed var(--line-strong);
+      background: rgba(255, 255, 255, 0.52);
+      color: var(--ink);
+      cursor: pointer;
+      text-align: left;
+      font: 500 0.92rem/1.4 "Instrument Sans", sans-serif;
+    }
+    .bookmark-highlight { background: linear-gradient(180deg, rgba(182, 106, 60, 0.06), rgba(255, 255, 255, 0.78)); }
+    hr { border: 0; border-top: 1px solid var(--line); }
+    @media (max-width: 1120px) {
+      .workspace { grid-template-columns: 1fr; }
+      .rail { position: static; }
+      .grid, .wide-grid, .split-panels, .filter-bar { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 720px) {
+      .shell { width: min(100vw - 18px, 1460px); }
+      .stat-grid, .data-grid, .content-grid, .step-grid { grid-template-columns: 1fr; }
+      h1 { font-size: 2.25rem; }
+    }
     """
     script = f"""
     <script>
@@ -3043,26 +3518,41 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
 </head>
 <body>
   <div class="shell">
-    <div class="topbar">
-      <a class="brand" href="/index.html">
-        <h1>Personal Wiki</h1>
-        <p>Write in Obsidian. Use this layer to search, connect, and ask across your notes and imported documents.</p>
-      </a>
-      <div class="top-actions">
-        <div class="nav">
-          <a href="/index.html">Home</a>
-          <a href="/browse/index.html">Browse</a>
-          <a href="/bookmarks/index.html">Bookmarks</a>
-          <a href="/sources/index.html">Add Docs</a>
-          <a href="/graph/index.html">Graph</a>
-          <a href="/chat/index.html">Ask</a>
-          <a href="/articles/index.html">Articles</a>
+    <div class="workspace">
+      <aside class="rail">
+        <a class="brand" href="/index.html">
+          <h1>Personal Wiki</h1>
+          <p>Write in Obsidian. Use the companion app to capture outside material, search everything, and synthesize patterns across the vault.</p>
+        </a>
+        <div class="rail-card">
+          <div class="workspace-note">Command desk</div>
+          <div class="nav">
+            <a href="/index.html">Home</a>
+            <a href="/chat/index.html">Ask</a>
+            <a href="/sources/index.html">Capture</a>
+            <a href="/browse/index.html">Browse</a>
+            <a href="/articles/index.html">Articles</a>
+            <a href="/graph/index.html">Graph</a>
+            <a href="/bookmarks/index.html">Bookmarks</a>
+          </div>
         </div>
-        <input class="search" data-search-input placeholder="Search notes, articles, tags, folders" />
-        <div class="search-results hidden" data-search-results></div>
-      </div>
+        <div class="rail-card search-wrap">
+          <div class="workspace-note">Search across notes, articles, tags, folders</div>
+          <input class="search" data-search-input placeholder="Search your vault..." />
+          <div class="search-results hidden" data-search-results></div>
+        </div>
+        <div class="rail-card">
+          <div class="workspace-note">Model</div>
+          <div class="entry-link">
+            <strong>Obsidian is the writing home.</strong>
+            <div class="muted">This UI is for capture, retrieval, linked context, and synthesis.</div>
+          </div>
+        </div>
+      </aside>
+      <main class="stage">
+        {body}
+      </main>
     </div>
-    {body}
   </div>
   {script}
 </body>
@@ -3542,53 +4032,53 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     <div class="wide-grid">
       <main class="list">
         <section class="card hero">
-          <span class="kicker">Obsidian + Wiki Layer</span>
-          <h1>Keep writing in Obsidian. Use this app to read, search, and connect everything.</h1>
-          <p class="muted">The simplest mental model is: Obsidian is where you write, this wiki is where you search, browse linked pages, import outside documents, and ask questions across the whole corpus.</p>
+          <span class="kicker">Command Desk</span>
+          <h1>Your vault is where you write. This layer is where you connect, capture, and think.</h1>
+          <p class="muted">Stop treating the wiki like a static export. Use it as the command surface for your Obsidian brain: ask questions, inspect linked context, capture outside material, and turn scattered notes into durable pages.</p>
           <div class="button-row">
             <a class="button" href="/chat/index.html" style="text-decoration:none;">Ask the wiki</a>
+            <a class="button secondary" href="/sources/index.html" style="text-decoration:none;">Open capture</a>
             <a class="button secondary" href="/browse/index.html" style="text-decoration:none;">Browse library</a>
-            <a class="button secondary" href="/sources/index.html" style="text-decoration:none;">Add docs</a>
           </div>
           <div class="chip-list" style="margin-top:18px;">{''.join(topic_cards[:24]) or "<span class='muted'>No tags found.</span>"}</div>
         </section>
         <section class="card">
           <div class="section-heading">
             <div>
-              <div class="eyebrow">Start Here</div>
-              <h2 style="margin:6px 0 0;">How to actually use this</h2>
+              <div class="eyebrow">Default Loop</div>
+              <h2 style="margin:6px 0 0;">How to actually use this day to day</h2>
             </div>
           </div>
           <div class="step-grid">
             <div class="step-card">
-              <strong>1. Write</strong>
-              <div>Keep creating notes in Obsidian. That stays your source of truth.</div>
+              <strong>1. Write in Obsidian</strong>
+              <div>Your vault stays canonical. Meeting notes, journals, half-baked ideas, and linked notes all begin there.</div>
             </div>
             <div class="step-card">
-              <strong>2. Open Locally</strong>
-              <div>Run one command to refresh the wiki and open it in your browser.</div>
+              <strong>2. Open the companion app</strong>
+              <div>Refresh the compiled layer when you want synthesis, search, and a calmer reading surface.</div>
               <div class="command-block">cd personal-wiki\npython3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>
             </div>
             <div class="step-card">
-              <strong>3. Add Outside Docs</strong>
-              <div>Use Add Docs for PDFs, URLs, or files that do not already live in Obsidian.</div>
-              <div class="command-block">python3 -m personal_wiki.cli add "/path/to/file.pdf" --config personal_wiki/config.local.json</div>
+              <strong>3. Capture from here</strong>
+              <div>Use the local UI for quick notes, pasted excerpts, PDFs, and URLs. Everything lands back in the same Obsidian-backed inbox.</div>
+              <div class="command-block">Open Capture → paste a URL, upload a file, or write a quick note</div>
             </div>
           </div>
         </section>
         <section class="card">
           <div class="step-grid">
             <div class="step-card">
-              <strong>Hosted URL</strong>
-              <div>The Vercel link is the read-only version. Use it for browsing and asking questions from anywhere.</div>
+              <strong>Local app</strong>
+              <div>This is the editable mode. Capture, upload, paste, and rebuild happen here against the local vault.</div>
             </div>
             <div class="step-card">
-              <strong>Local Mode</strong>
-              <div>The local app is the editable version. That is where Add Docs and file uploads work.</div>
+              <strong>Hosted site</strong>
+              <div>The Vercel URL is the remote reading surface. Good for browse and ask, but it cannot write into your laptop vault.</div>
             </div>
             <div class="step-card">
-              <strong>Best Flow</strong>
-              <div>Write in Obsidian, open the wiki locally when you want synthesis, and use the hosted URL when you only want to read.</div>
+              <strong>Best mental model</strong>
+              <div>Obsidian is the notebook. This app is the reading room, capture inbox, and synthesis layer wrapped around it.</div>
             </div>
           </div>
         </section>
@@ -3615,10 +4105,10 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         <section class="card">
           <div class="section-heading">
             <div>
-              <div class="eyebrow">Document Inbox</div>
-              <h2 style="margin:6px 0 0;">Recently added documents</h2>
+              <div class="eyebrow">Capture Queue</div>
+              <h2 style="margin:6px 0 0;">Recent outside material and quick captures</h2>
             </div>
-            <a href="/sources/index.html">Open sources</a>
+            <a href="/sources/index.html">Open capture</a>
           </div>
           <div class="list">{recent_document_cards}</div>
         </section>
@@ -3674,15 +4164,15 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
       <aside class="list">
         <section class="card">
           <p class="meta">Default Flow</p>
-          <h2>Write there, think here.</h2>
-          <p class="muted">Obsidian remains the place to capture notes. This app is the cleaner layer for search, linked pages, imported documents, and synthesis.</p>
+          <h2>Write there. Review here. Capture from both.</h2>
+          <p class="muted">The vault remains primary, but the local UI should be just as valid for outside documents and fast note capture when you are already in browser mode.</p>
         </section>
         <section class="card">
           <h2>Three places to start</h2>
           <div class="list">
             <a class="entry-link" href="/chat/index.html"><strong>Ask</strong><span class="muted">Get a synthesis first</span></a>
             <a class="entry-link" href="/browse/index.html"><strong>Browse</strong><span class="muted">Scan the whole library</span></a>
-            <a class="entry-link" href="/sources/index.html"><strong>Add Docs</strong><span class="muted">Import files and URLs</span></a>
+            <a class="entry-link" href="/sources/index.html"><strong>Capture</strong><span class="muted">Add notes, files, or URLs</span></a>
           </div>
         </section>
         <section class="card">
@@ -4154,9 +4644,9 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     <div class="wide-grid">
       <main class="list">
         <section class="card hero">
-          <span class="kicker">Add Docs</span>
-          <h1>Bring outside material into the same Obsidian-backed wiki.</h1>
-          <p class="muted">Use this page only for things that do not already live in Obsidian: PDFs, exported docs, copied markdown, or URLs you want searchable beside your notes.</p>
+          <span class="kicker">Capture</span>
+          <h1>Capture from the UI without breaking the Obsidian-first model.</h1>
+          <p class="muted">This page writes back into the same vault-backed inbox. Use it for quick notes, pasted excerpts, PDFs, exports, and URLs you want indexed beside your notes.</p>
         </section>
         <section class="card">
           <div class="mode-banner" data-runtime-mode>
@@ -4166,11 +4656,12 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         <section class="card">
           <div class="section-heading">
             <div>
-              <div class="eyebrow">Add</div>
-              <h2 style="margin:6px 0 0;">Add a document or URL</h2>
+              <div class="eyebrow">Capture Into Vault</div>
+              <h2 style="margin:6px 0 0;">Quick note, URL, or file</h2>
             </div>
           </div>
           <form class="chat-form" data-add-form>
+            <textarea class="chat-input" name="content" placeholder="Write a quick note, paste a markdown excerpt, or leave this blank if you are ingesting a file or URL."></textarea>
             <input class="filter-input" type="url" name="url" placeholder="Paste a URL to ingest, or leave blank if uploading a file" />
             <input class="filter-input" type="file" name="file" />
             <input class="filter-input" type="text" name="title" placeholder="Optional title override" />
@@ -4181,10 +4672,10 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
               Rerun absorb too
             </label>
             <div class="button-row">
-              <button class="button" type="submit">Add to wiki</button>
+              <button class="button" type="submit">Capture into wiki</button>
             </div>
           </form>
-          <div class="callout" data-add-status style="margin-top:16px;">Use either a URL or a file upload. The wiki will rebuild after ingest.</div>
+          <div class="callout" data-add-status style="margin-top:16px;">Use any one of the three inputs: quick note, URL, or file. The local app will write into the vault inbox and rebuild the wiki.</div>
         </section>
         <section class="card">
           <div class="data-grid">
@@ -4198,8 +4689,8 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         <section class="card">
           <div class="section-heading">
             <div>
-              <div class="eyebrow">Recent Imports</div>
-              <h2 style="margin:6px 0 0;">Document inbox activity</h2>
+              <div class="eyebrow">Recent Captures</div>
+              <h2 style="margin:6px 0 0;">Inbox activity</h2>
             </div>
           </div>
           <div class="list">{recent_import_cards}</div>
@@ -4225,8 +4716,8 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         </section>
         <section class="card">
           <div class="callout">
-            <strong>Fastest way to use this</strong>
-            <p class="muted" style="margin:8px 0 0;">Write notes in Obsidian, then run <code>python3 -m personal_wiki.cli open --config personal_wiki/config.local.json</code>. Use this Add Docs page only for outside files and URLs.</p>
+            <strong>What belongs here</strong>
+            <p class="muted" style="margin:8px 0 0;">Use this page when you are already in the companion app and want to capture quickly without tabbing back into Obsidian. The output still lands in the same vault-backed inbox.</p>
           </div>
         </section>
       </aside>
@@ -4238,25 +4729,26 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     const isLocalRuntime = ['127.0.0.1', 'localhost'].includes(window.location.hostname);
     if (runtimeMode) {{
       if (isLocalRuntime) {{
-        runtimeMode.innerHTML = '<strong>Local editable mode</strong><div class="muted" style="margin-top:8px;">Uploads and URL ingest work here. This is the mode to use when you want to add new material to the wiki.</div><div class="command-block">python3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>';
+        runtimeMode.innerHTML = '<strong>Local editable mode</strong><div class="muted" style="margin-top:8px;">Quick notes, uploads, pasted excerpts, and URL ingest work here. Everything writes back into the Obsidian-backed inbox.</div><div class="command-block">python3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>';
       }} else {{
-        runtimeMode.innerHTML = '<strong>Hosted read-only mode</strong><div class="muted" style="margin-top:8px;">This hosted site is for reading, browsing, and asking questions. To add new documents, open the local app on your laptop and use the same Add Docs page there.</div><div class="command-block">cd personal-wiki\\npython3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>';
+        runtimeMode.innerHTML = '<strong>Hosted read-only mode</strong><div class="muted" style="margin-top:8px;">This hosted site is for reading, browsing, and asking questions. To capture new notes or documents, open the local app on your laptop and use this same page there.</div><div class="command-block">cd personal-wiki\\npython3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>';
         if (addForm) addForm.style.display = 'none';
-        if (addStatus) addStatus.textContent = 'This hosted site is read-only. Open the local app to add new documents.';
+        if (addStatus) addStatus.textContent = 'This hosted site is read-only. Open the local app to capture notes or documents into your vault.';
       }}
     }}
     if (addForm && addStatus) {{
       addForm.addEventListener('submit', async (event) => {{
         event.preventDefault();
         const formData = new FormData(addForm);
+        const content = (formData.get('content') || '').toString().trim();
         const hasUrl = (formData.get('url') || '').toString().trim();
         const fileValue = formData.get('file');
         const hasFile = fileValue && typeof fileValue === 'object' && fileValue.size > 0;
-        if (!hasUrl && !hasFile) {{
-          addStatus.textContent = 'Choose a file or paste a URL first.';
+        if (!content && !hasUrl && !hasFile) {{
+          addStatus.textContent = 'Write a note, choose a file, or paste a URL first.';
           return;
         }}
-        addStatus.textContent = 'Adding source and rebuilding the wiki...';
+        addStatus.textContent = 'Capturing into the vault and rebuilding the wiki...';
         try {{
           const response = await fetch('/api/add', {{
             method: 'POST',
@@ -4267,7 +4759,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             throw new Error(payload.error || 'Add failed');
           }}
           const savedPath = payload.added && payload.added.saved_path ? payload.added.saved_path : 'saved';
-          addStatus.innerHTML = `Added <code>${{savedPath}}</code>. Rebuilt ${{payload.built && payload.built.entries ? payload.built.entries : ''}} entries. Refreshing this page...`;
+          addStatus.innerHTML = `Captured <code>${{savedPath}}</code>. Rebuilt ${{payload.built && payload.built.entries ? payload.built.entries : ''}} entries. Refreshing this page...`;
           setTimeout(() => window.location.reload(), 1200);
         }} catch (error) {{
           addStatus.textContent = error instanceof Error ? error.message : String(error);

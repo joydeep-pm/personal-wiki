@@ -14,6 +14,7 @@ import cgi
 
 from .core import (
     add_document,
+    add_captured_note,
     add_uploaded_document,
     absorb_entries,
     answer_query,
@@ -439,6 +440,7 @@ def run() -> None:
                         tags: list[str] = []
                         aliases: list[str] = []
                         title = None
+                        content = None
                         rebuild_absorb = False
                         result = None
                         if "multipart/form-data" in content_type:
@@ -454,6 +456,7 @@ def run() -> None:
                             title = form.getfirst("title") or None
                             tags = parse_csv_args([form.getfirst("tags", "")])
                             aliases = parse_csv_args([form.getfirst("aliases", "")])
+                            content = (form.getfirst("content") or "").strip() or None
                             rebuild_absorb = str(form.getfirst("with_absorb", "")).lower() in {"1", "true", "on", "yes"}
                             url = (form.getfirst("url") or "").strip()
                             upload = form["file"] if "file" in form else None
@@ -468,20 +471,26 @@ def run() -> None:
                                 )
                             elif url:
                                 result = add_document(config, url, title=title, tags=tags, aliases=aliases)
+                            elif content:
+                                result = add_captured_note(config, content, title=title, tags=tags, aliases=aliases)
                             else:
-                                raise ValueError("Provide a file upload or URL.")
+                                raise ValueError("Provide a note, file upload, or URL.")
                         else:
                             length = int(self.headers.get("Content-Length", "0"))
                             raw_body = self.rfile.read(length) if length else b"{}"
                             payload = json.loads(raw_body.decode("utf-8"))
                             target = str(payload.get("target", "")).strip()
                             title = str(payload.get("title", "")).strip() or None
+                            content = str(payload.get("content", "")).strip() or None
                             tags = parse_csv_args(payload.get("tags") if isinstance(payload.get("tags"), list) else [str(payload.get("tags", ""))])
                             aliases = parse_csv_args(payload.get("aliases") if isinstance(payload.get("aliases"), list) else [str(payload.get("aliases", ""))])
                             rebuild_absorb = bool(payload.get("with_absorb"))
-                            if not target:
-                                raise ValueError("target is required")
-                            result = add_document(config, target, title=title, tags=tags, aliases=aliases)
+                            if target:
+                                result = add_document(config, target, title=title, tags=tags, aliases=aliases)
+                            elif content:
+                                result = add_captured_note(config, content, title=title, tags=tags, aliases=aliases)
+                            else:
+                                raise ValueError("target or content is required")
 
                         entries = ingest_sources(config)
                         absorb_stats = absorb_entries(config) if rebuild_absorb else None

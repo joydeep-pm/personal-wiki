@@ -32,6 +32,7 @@ python3 -m personal_wiki.cli ingest --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli absorb --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli build --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli all --config personal_wiki/config.sample.json
+python3 -m personal_wiki.cli open --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli add ~/Downloads/paper.pdf --tags research,pdf --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli add "https://example.com/report" --title "Example Report" --with-absorb --config personal_wiki/config.sample.json
 python3 -m personal_wiki.cli lint --config personal_wiki/config.sample.json
@@ -56,5 +57,13 @@ The generated site includes:
 - `/wikis/<slug>/index.html`
 
 If you want to host the actual wiki UI privately on Vercel without committing your personal corpus into GitHub, use `bundle-hosted` to generate a deploy bundle locally and then deploy that bundle directly with the Vercel CLI.
+
+## Simplest workflow
+
+1. Write notes in Obsidian.
+2. Run `python3 -m personal_wiki.cli open --config personal_wiki/config.local.json`.
+3. Use the local browser UI for `Ask`, `Browse`, and `Add Docs`.
+4. Use `Add Docs` only for PDFs, files, or URLs that do not already live in Obsidian.
+5. Treat the hosted Vercel URL as the read-only version for browsing and asking, not the place where you ingest new files.
 
 More detailed package notes live in `personal_wiki/README.md`.

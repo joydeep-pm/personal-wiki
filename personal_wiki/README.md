@@ -21,6 +21,7 @@ python3 -m personal_wiki.cli ingest --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli absorb --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli build --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli all --config personal_wiki/config.local.json
+python3 -m personal_wiki.cli open --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli add ~/Downloads/paper.pdf --tags research,pdf --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli add "https://example.com/report" --title "Example Report" --with-absorb --config personal_wiki/config.local.json
 python3 -m personal_wiki.cli lint --config personal_wiki/config.local.json
@@ -44,6 +45,14 @@ When the local server is running, the generated site now includes:
 - `/articles/index.html`: absorbed article archive
 - `/chat/index.html`: chat-with-your-wiki page backed by `POST /api/chat`
 - `/wikis/<slug>/index.html`: optional topic-scoped sub-wiki home
+
+## Recommended day-to-day flow
+
+1. Keep Obsidian as the authoring surface.
+2. Run `python3 -m personal_wiki.cli open --config personal_wiki/config.local.json` when you want the latest wiki locally.
+3. Use `Ask`, `Browse`, and `Articles` for reading and synthesis.
+4. Use `Add Docs` only for files or URLs that are outside your Obsidian vault.
+5. Treat the hosted Vercel deployment as the read-only version.
 
 ## Hosted private deployment
 

@@ -229,6 +229,19 @@ def default_semantic_config() -> dict[str, Any]:
     }
 
 
+def default_obsidian_workflow() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "vault_dir": "",
+        "raw_dir_name": "raw",
+        "wiki_dir_name": "wiki",
+        "templates_dir_name": "templates",
+        "schema_file": "CLAUDE.md",
+        "use_vault_inbox": True,
+        "sync_compiled_wiki": True,
+    }
+
+
 def load_config(path: str | Path) -> dict[str, Any]:
     config_path = Path(path)
     config = json.loads(config_path.read_text())
@@ -247,9 +260,6 @@ def load_config(path: str | Path) -> dict[str, Any]:
             source_path = (root_dir / source_path).resolve()
         normalized["path"] = str(source_path)
         normalized_sources.append(normalized)
-    inbox_source = document_inbox_source(config)
-    if not any(item["type"] == "document_tree" and Path(item["path"]) == Path(inbox_source["path"]) for item in normalized_sources):
-        normalized_sources.append(inbox_source)
     config["sources"] = normalized_sources
 
     absorb = default_absorb_config()
@@ -258,6 +268,46 @@ def load_config(path: str | Path) -> dict[str, Any]:
     semantic = default_semantic_config()
     semantic.update(config.get("semantic", {}))
     config["semantic"] = semantic
+    obsidian_workflow = default_obsidian_workflow()
+    obsidian_workflow.update(config.get("obsidian_workflow", {}))
+    if not obsidian_workflow.get("vault_dir"):
+        primary_obsidian = next((item for item in normalized_sources if item.get("type") == "obsidian"), None)
+        if primary_obsidian is not None:
+            obsidian_workflow["vault_dir"] = primary_obsidian["path"]
+    if obsidian_workflow.get("vault_dir"):
+        vault_dir = Path(str(obsidian_workflow["vault_dir"])).expanduser()
+        if not vault_dir.is_absolute():
+            vault_dir = (root_dir / vault_dir).resolve()
+        obsidian_workflow["vault_dir"] = str(vault_dir)
+    else:
+        obsidian_workflow["enabled"] = False
+    config["obsidian_workflow"] = obsidian_workflow
+
+    vault_dir_value = str(obsidian_workflow.get("vault_dir") or "")
+    if vault_dir_value:
+        vault_dir = Path(vault_dir_value)
+        for source in config["sources"]:
+            if source.get("type") != "obsidian":
+                continue
+            if Path(source["path"]) != vault_dir:
+                continue
+            excludes = set(ensure_list(source.get("exclude")))
+            excludes.update(
+                {
+                    ".obsidian/**",
+                    "wiki/**",
+                    "templates/**",
+                    "raw/_add_log.jsonl",
+                    "raw/**/*.meta.json",
+                }
+            )
+            source["exclude"] = sorted(excludes)
+
+    if not (obsidian_workflow.get("enabled") and obsidian_workflow.get("use_vault_inbox") and obsidian_workflow.get("vault_dir")):
+        inbox_source = document_inbox_source(config)
+        if not any(item["type"] == "document_tree" and Path(item["path"]) == Path(inbox_source["path"]) for item in config["sources"]):
+            config["sources"].append(inbox_source)
+
     topic_wikis: list[dict[str, Any]] = []
     for topic in config.get("topic_wikis", []):
         normalized_topic = {
@@ -277,16 +327,36 @@ def load_config(path: str | Path) -> dict[str, Any]:
 
 def workspace_paths(config: dict[str, Any]) -> dict[str, Path]:
     workspace = Path(config["workspace_dir"])
+    workflow = config.get("obsidian_workflow", {})
+    vault_dir = Path(str(workflow.get("vault_dir"))) if workflow.get("vault_dir") else None
+    if vault_dir is not None:
+        raw_root = vault_dir / str(workflow.get("raw_dir_name") or "raw")
+        wiki_root = vault_dir / str(workflow.get("wiki_dir_name") or "wiki")
+        templates_root = vault_dir / str(workflow.get("templates_dir_name") or "templates")
+        schema_path = vault_dir / str(workflow.get("schema_file") or "CLAUDE.md")
+    else:
+        raw_root = None
+        wiki_root = None
+        templates_root = None
+        schema_path = None
+    use_vault_inbox = bool(vault_dir is not None and workflow.get("enabled") and workflow.get("use_vault_inbox"))
+    inbox_dir = (raw_root / "inbox") if use_vault_inbox and raw_root is not None else (workspace / "sources" / "inbox")
+    add_log_path = (raw_root / "_add_log.jsonl") if use_vault_inbox and raw_root is not None else (workspace / "sources" / "inbox" / "_add_log.jsonl")
     return {
         "workspace": workspace,
         "raw_dir": workspace / "raw" / "entries",
         "absorbed_dir": workspace / "absorbed",
         "wiki_dir": workspace / "wiki",
         "site_dir": workspace / "site",
-        "inbox_dir": workspace / "sources" / "inbox",
-        "add_log_path": workspace / "sources" / "inbox" / "_add_log.jsonl",
+        "inbox_dir": inbox_dir,
+        "add_log_path": add_log_path,
         "semantic_cache_path": workspace / "semantic" / "cache.json",
         "semantic_index_path": workspace / "semantic" / "index.json",
+        "vault_dir": vault_dir,
+        "vault_raw_dir": raw_root,
+        "vault_wiki_dir": wiki_root,
+        "vault_templates_dir": templates_root,
+        "vault_schema_path": schema_path,
     }
 
 
@@ -301,6 +371,249 @@ def document_inbox_source(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def write_if_missing(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(text, encoding="utf-8")
+
+
+def obsidian_schema_markdown(config: dict[str, Any]) -> str:
+    vault_name = Path(str(config.get("obsidian_workflow", {}).get("vault_dir") or "joybrain")).name
+    return textwrap.dedent(
+        f"""\
+        # LLM Knowledge Base — Schema
+
+        ## Overview
+        This Obsidian vault is the source of truth for {vault_name}.
+        Raw source material lives in `raw/`.
+        The compiled AI-maintained wiki lives in `wiki/`.
+        Write notes directly in Obsidian. Use the AI to compile, link, query, and maintain the wiki.
+
+        ## Directory Structure
+        - `raw/` — read-only source material added by the user
+        - `wiki/index.md` — master index for the compiled wiki
+        - `wiki/log.md` — append-only operations log
+        - `wiki/concepts/` — one page per major concept
+        - `wiki/entities/` — people, companies, tools, and named things
+        - `wiki/sources/` — source summaries and normalized source pages
+        - `wiki/syntheses/` — cross-cutting analyses
+        - `wiki/outputs/` — saved answers and generated outputs
+
+        ## Rules
+        - Never modify files in `raw/` unless explicitly told to.
+        - Use `[[wikilinks]]` for internal references.
+        - Prefer updating existing wiki pages over creating duplicates.
+        - Keep `wiki/index.md` and `wiki/log.md` current.
+        - If a concept appears repeatedly, create or expand a page in `wiki/concepts/`.
+        - Save generated answers to `wiki/outputs/` when explicitly requested.
+
+        ## Core Operations
+        ### INGEST
+        Read new material from `raw/`, summarize it, connect it to existing pages, and update the wiki.
+
+        ### COMPILE
+        Maintain concept pages, source pages, indexes, and links inside `wiki/`.
+
+        ### QUERY
+        Answer from the compiled wiki, cite the relevant pages, and optionally file the answer back into `wiki/outputs/`.
+
+        ### LINT
+        Check for broken links, duplicates, stale pages, weak summaries, and missing connections.
+        """
+    ).strip() + "\n"
+
+
+def ensure_obsidian_scaffold(config: dict[str, Any]) -> dict[str, str]:
+    paths = workspace_paths(config)
+    vault_dir = paths.get("vault_dir")
+    if vault_dir is None:
+        return {}
+
+    raw_dir = paths["vault_raw_dir"]
+    wiki_dir = paths["vault_wiki_dir"]
+    templates_dir = paths["vault_templates_dir"]
+    schema_path = paths["vault_schema_path"]
+    assert raw_dir is not None and wiki_dir is not None and templates_dir is not None and schema_path is not None
+
+    for directory in [
+        raw_dir / "articles",
+        raw_dir / "papers",
+        raw_dir / "repos",
+        raw_dir / "datasets",
+        raw_dir / "assets",
+        raw_dir / "inbox",
+        wiki_dir / "concepts",
+        wiki_dir / "entities",
+        wiki_dir / "sources",
+        wiki_dir / "syntheses",
+        wiki_dir / "outputs",
+        wiki_dir / "attachments" / "images",
+        templates_dir,
+    ]:
+        directory.mkdir(parents=True, exist_ok=True)
+
+    write_if_missing(
+        schema_path,
+        obsidian_schema_markdown(config),
+    )
+    write_if_missing(
+        templates_dir / "raw-source-template.md",
+        textwrap.dedent(
+            """\
+            ---
+            title: "{{title}}"
+            source: "{{url}}"
+            author: "{{author}}"
+            published: "{{published}}"
+            clipped: "{{date}}"
+            tags: [raw]
+            type: source
+            status: raw
+            ---
+
+            {{content}}
+            """
+        ),
+    )
+    write_if_missing(
+        templates_dir / "query-output-template.md",
+        textwrap.dedent(
+            """\
+            ---
+            title: ""
+            date_created: ""
+            date_modified: ""
+            summary: ""
+            tags: []
+            type: output
+            status: draft
+            ---
+
+            ## Question
+
+            ## Answer
+
+            ## Sources
+            """
+        ),
+    )
+    write_if_missing(wiki_dir / "index.md", "# Wiki Index\n\nThe compiled wiki will appear here after the first build.\n")
+    write_if_missing(wiki_dir / "log.md", "# Wiki Log\n\nThis file is maintained by the wiki build and query flow.\n")
+    for folder_name, heading in [
+        ("concepts", "Concepts"),
+        ("entities", "Entities"),
+        ("sources", "Sources"),
+        ("syntheses", "Syntheses"),
+        ("outputs", "Outputs"),
+    ]:
+        write_if_missing(wiki_dir / folder_name / "_index.md", f"# {heading}\n\nThis section is ready.\n")
+
+    return {
+        "vault_dir": str(vault_dir),
+        "raw_dir": str(raw_dir),
+        "wiki_dir": str(wiki_dir),
+        "templates_dir": str(templates_dir),
+        "schema_path": str(schema_path),
+    }
+
+
+def wipe_markdown_tree(directory: Path) -> None:
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+
+
+def replace_export_links(text: str) -> str:
+    return (
+        text.replace("(./entries/", "(./sources/")
+        .replace("(./articles/", "(./concepts/")
+        .replace("(../entries/", "(../sources/")
+        .replace("(../articles/", "(../concepts/")
+        .replace("](./entries/", "](./sources/")
+        .replace("](./articles/", "](./concepts/")
+    )
+
+
+def sync_obsidian_compiled_wiki(config: dict[str, Any], entries: list[Entry], articles: list[AbsorbedArticle]) -> None:
+    workflow = config.get("obsidian_workflow", {})
+    if not (workflow.get("enabled") and workflow.get("sync_compiled_wiki")):
+        return
+
+    paths = workspace_paths(config)
+    vault_wiki_dir = paths.get("vault_wiki_dir")
+    workspace_wiki_dir = paths["wiki_dir"]
+    if vault_wiki_dir is None:
+        return
+
+    ensure_obsidian_scaffold(config)
+    concepts_dir = vault_wiki_dir / "concepts"
+    sources_dir = vault_wiki_dir / "sources"
+    entities_dir = vault_wiki_dir / "entities"
+    syntheses_dir = vault_wiki_dir / "syntheses"
+    outputs_dir = vault_wiki_dir / "outputs"
+
+    wipe_markdown_tree(concepts_dir)
+    wipe_markdown_tree(sources_dir)
+    entities_dir.mkdir(parents=True, exist_ok=True)
+    syntheses_dir.mkdir(parents=True, exist_ok=True)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+
+    exported_entries = [entry for entry in entries if entry.source_type != "fieldtheory_jsonl"]
+    workspace_sources_dir = workspace_wiki_dir / "entries"
+    source_file_map = {path.stem: path for path in workspace_sources_dir.glob("*.md")}
+    for entry in sorted(exported_entries, key=lambda item: item.title.lower()):
+        source_file = source_file_map.get(entry.slug)
+        if source_file is None:
+            continue
+        target = sources_dir / source_file.name
+        target.write_text(replace_export_links(source_file.read_text(encoding="utf-8")), encoding="utf-8")
+
+    workspace_concepts_dir = workspace_wiki_dir / "articles"
+    for article_file in sorted(workspace_concepts_dir.glob("*.md")):
+        target = concepts_dir / article_file.name
+        target.write_text(replace_export_links(article_file.read_text(encoding="utf-8")), encoding="utf-8")
+
+    concept_links = "\n".join(
+        f"- [[concepts/{article.slug}|{article.title}]] — {article.summary or 'Compiled concept page'}"
+        for article in sorted(articles, key=lambda item: item.title.lower())
+    ) or "- None yet"
+    source_links = "\n".join(
+        f"- [[sources/{entry.slug}|{entry.title}]] — {entry.excerpt or 'Source page'}"
+        for entry in sorted(exported_entries, key=lambda item: ((item.date or ''), item.title.lower()), reverse=True)[:200]
+    ) or "- None yet"
+    root_index = textwrap.dedent(
+        f"""\
+        ---
+        title: "Wiki Index"
+        date_modified: {datetime.now().date().isoformat()}
+        total_sources: {len(exported_entries)}
+        total_concepts: {len(articles)}
+        ---
+
+        # Wiki Index
+
+        ## Overview
+        This compiled wiki is generated from the Obsidian vault's raw notes and imported documents.
+
+        ## Concepts
+        {concept_links}
+
+        ## Sources
+        {source_links}
+        """
+    )
+    (vault_wiki_dir / "index.md").write_text(root_index, encoding="utf-8")
+
+    workspace_log = workspace_wiki_dir / "_log.md"
+    if workspace_log.exists():
+        (vault_wiki_dir / "log.md").write_text(replace_export_links(workspace_log.read_text(encoding="utf-8")), encoding="utf-8")
+
+    (concepts_dir / "_index.md").write_text("# Concepts\n\n" + concept_links + "\n", encoding="utf-8")
+    (sources_dir / "_index.md").write_text("# Sources\n\n" + source_links + "\n", encoding="utf-8")
+    write_if_missing(entities_dir / "_index.md", "# Entities\n\nEntity pages will appear here.\n")
+    write_if_missing(syntheses_dir / "_index.md", "# Syntheses\n\nCross-cutting syntheses will appear here.\n")
+    write_if_missing(outputs_dir / "_index.md", "# Outputs\n\nSaved answers and generated outputs will appear here.\n")
+
 def slugify(text: str) -> str:
     parts = re.findall(r"[a-z0-9]+", text.lower())
     return "-".join(parts) or "untitled"
@@ -311,8 +624,21 @@ def normalize_title(text: str) -> str:
 
 
 def path_matches(rel_path: str, patterns: list[str]) -> bool:
-    rel = Path(rel_path)
-    return any(rel.match(pattern) for pattern in patterns)
+    normalized = rel_path.strip("/")
+    rel = Path(normalized)
+    for pattern in patterns:
+        cleaned = str(pattern).strip("/")
+        if not cleaned:
+            continue
+        if cleaned.endswith("/**"):
+            prefix = cleaned[:-3].strip("/")
+            if normalized == prefix or normalized.startswith(prefix + "/"):
+                return True
+        if normalized == cleaned or normalized.startswith(cleaned + "/"):
+            return True
+        if rel.match(cleaned) or fnmatch(normalized, cleaned):
+            return True
+    return False
 
 
 def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -455,11 +781,15 @@ def read_markdown_entry(source: dict[str, Any], path: Path) -> Entry:
 
 def read_sidecar_metadata(path: Path) -> dict[str, Any]:
     sidecar_path = Path(f"{path}.meta.json")
-    if not sidecar_path.exists():
+    try:
+        exists = sidecar_path.exists()
+    except OSError:
+        return {}
+    if not exists:
         return {}
     try:
         data = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, OSError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -1606,6 +1936,10 @@ def build_query_results(
         if matched_terms:
             score += matched_terms * 10
         if score > 0:
+            if entry.source_type == "fieldtheory_jsonl":
+                score = max(1, score - 18)
+            elif entry.source_type in {"obsidian", "markdown_tree", "document_tree"}:
+                score += 6
             ranked.append(
                 (
                     score,
@@ -1615,6 +1949,7 @@ def build_query_results(
                         "slug": entry.slug,
                         "folder": entry.folder,
                         "source_name": entry.source_name,
+                        "source_type": entry.source_type,
                         "excerpt": entry.excerpt,
                         "kind": "note",
                         "url": f"/entries/{entry.slug}.html",
@@ -1653,6 +1988,7 @@ def build_query_results(
         if matched_terms:
             score += matched_terms * 10
         if score > 0:
+            score += 10
             ranked.append(
                 (
                     score,
@@ -1662,6 +1998,7 @@ def build_query_results(
                         "slug": article.slug,
                         "folder": article.cluster_key,
                         "source_name": article.generated_with,
+                        "source_type": "article",
                         "excerpt": article.summary,
                         "kind": "article",
                         "url": f"/articles/{article.slug}.html",
@@ -1698,6 +2035,7 @@ def merge_query_results(
                 "slug": entry.slug,
                 "folder": entry.folder,
                 "source_name": entry.source_name,
+                "source_type": entry.source_type,
                 "excerpt": entry.excerpt,
                 "kind": "note",
                 "url": f"/entries/{entry.slug}.html",
@@ -1710,6 +2048,7 @@ def merge_query_results(
                 "slug": article.slug,
                 "folder": article.cluster_key,
                 "source_name": article.generated_with,
+                "source_type": "article",
                 "excerpt": article.summary,
                 "kind": "article",
                 "url": f"/articles/{article.slug}.html",
@@ -1718,6 +2057,12 @@ def merge_query_results(
             continue
         key = item["url"]
         boost = float(item["score"]) + max(0, (limit - rank))
+        if item.get("source_type") == "fieldtheory_jsonl":
+            boost = max(0.0, boost - 20)
+        elif item.get("source_type") == "article":
+            boost += 8
+        elif item.get("source_type") in {"obsidian", "markdown_tree", "document_tree"}:
+            boost += 4
         if key in merged:
             merged[key]["hybrid_score"] = max(float(merged[key].get("hybrid_score", 0)), float(merged[key].get("score", 0)) + boost)
         else:
@@ -2631,6 +2976,11 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
     .starter { padding: 12px 14px; border: 1px dashed var(--line-strong); background: var(--surface-low); cursor: pointer; text-align: left; font: 500 0.9rem/1.4 "Space Grotesk", sans-serif; color: var(--ink); border-radius: 0; }
     .key-value-list { display: grid; gap: 8px; }
     .key-value { display: flex; justify-content: space-between; gap: 18px; padding: 12px 14px; border: 1px solid var(--line); background: #fffdfd; border-radius: 0; }
+    .step-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .step-card { padding: 16px; border: 1px solid var(--line); background: #fffdfd; }
+    .step-card strong { display: block; margin-bottom: 8px; font: 700 0.8rem/1 "Space Grotesk", sans-serif; letter-spacing: 0.1em; text-transform: uppercase; color: var(--navy); }
+    .command-block { margin-top: 10px; padding: 12px 14px; border: 1px solid var(--line); background: var(--navy); color: #f6f3f4; font: 500 0.84rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+    .mode-banner { padding: 14px 16px; border: 1px solid var(--line-strong); background: linear-gradient(180deg, rgba(247,189,72,0.14), rgba(251,247,248,0.96)); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .topbar .search-results .entry-link { border-left: 0; border-right: 0; }
     article.card h1 + .muted { font-size: 1.05rem; max-width: 58ch; }
@@ -2696,14 +3046,14 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
     <div class="topbar">
       <a class="brand" href="/index.html">
         <h1>Personal Wiki</h1>
-        <p>Compiled research archive from notes, imported documents, bookmarks, and absorbed concept briefings.</p>
+        <p>Write in Obsidian. Use this layer to search, connect, and ask across your notes and imported documents.</p>
       </a>
       <div class="top-actions">
         <div class="nav">
           <a href="/index.html">Home</a>
           <a href="/browse/index.html">Browse</a>
           <a href="/bookmarks/index.html">Bookmarks</a>
-          <a href="/sources/index.html">Sources</a>
+          <a href="/sources/index.html">Add Docs</a>
           <a href="/graph/index.html">Graph</a>
           <a href="/chat/index.html">Ask</a>
           <a href="/articles/index.html">Articles</a>
@@ -2721,6 +3071,7 @@ def html_shell(title: str, body: str, *, search_path: str = "/search-index.json"
 
 
 def build_site(config: dict[str, Any]) -> dict[str, int]:
+    ensure_obsidian_scaffold(config)
     entries = load_raw_entries(config)
     articles = load_absorbed_articles(config)
     topic_wikis = load_topic_wikis(config)
@@ -3191,19 +3542,55 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     <div class="wide-grid">
       <main class="list">
         <section class="card hero">
-          <span class="kicker">Local Knowledge Base</span>
-          <h1>Your notes, collapsed into a usable wiki.</h1>
-          <p class="muted">This build indexes local notes, keeps the raw sources intact, and adds absorbed concept articles so repeated ideas become durable pages instead of scattered fragments.</p>
+          <span class="kicker">Obsidian + Wiki Layer</span>
+          <h1>Keep writing in Obsidian. Use this app to read, search, and connect everything.</h1>
+          <p class="muted">The simplest mental model is: Obsidian is where you write, this wiki is where you search, browse linked pages, import outside documents, and ask questions across the whole corpus.</p>
           <div class="button-row">
             <a class="button" href="/chat/index.html" style="text-decoration:none;">Ask the wiki</a>
             <a class="button secondary" href="/browse/index.html" style="text-decoration:none;">Browse library</a>
-            <a class="button secondary" href="/sources/index.html" style="text-decoration:none;">Open sources</a>
-            <a class="button secondary" href="/graph/index.html" style="text-decoration:none;">Open graph</a>
-            <a class="button secondary" href="/bookmarks/index.html" style="text-decoration:none;">Open bookmarks</a>
-            <a class="button secondary" href="/bookmarks/insights/index.html" style="text-decoration:none;">Bookmark analytics</a>
-            <a class="button secondary" href="/articles/index.html" style="text-decoration:none;">Browse absorbed articles</a>
+            <a class="button secondary" href="/sources/index.html" style="text-decoration:none;">Add docs</a>
           </div>
           <div class="chip-list" style="margin-top:18px;">{''.join(topic_cards[:24]) or "<span class='muted'>No tags found.</span>"}</div>
+        </section>
+        <section class="card">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Start Here</div>
+              <h2 style="margin:6px 0 0;">How to actually use this</h2>
+            </div>
+          </div>
+          <div class="step-grid">
+            <div class="step-card">
+              <strong>1. Write</strong>
+              <div>Keep creating notes in Obsidian. That stays your source of truth.</div>
+            </div>
+            <div class="step-card">
+              <strong>2. Open Locally</strong>
+              <div>Run one command to refresh the wiki and open it in your browser.</div>
+              <div class="command-block">cd personal-wiki\npython3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>
+            </div>
+            <div class="step-card">
+              <strong>3. Add Outside Docs</strong>
+              <div>Use Add Docs for PDFs, URLs, or files that do not already live in Obsidian.</div>
+              <div class="command-block">python3 -m personal_wiki.cli add "/path/to/file.pdf" --config personal_wiki/config.local.json</div>
+            </div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="step-grid">
+            <div class="step-card">
+              <strong>Hosted URL</strong>
+              <div>The Vercel link is the read-only version. Use it for browsing and asking questions from anywhere.</div>
+            </div>
+            <div class="step-card">
+              <strong>Local Mode</strong>
+              <div>The local app is the editable version. That is where Add Docs and file uploads work.</div>
+            </div>
+            <div class="step-card">
+              <strong>Best Flow</strong>
+              <div>Write in Obsidian, open the wiki locally when you want synthesis, and use the hosted URL when you only want to read.</div>
+            </div>
+          </div>
         </section>
         <section class="card">
           <div class="stat-grid">
@@ -3286,9 +3673,17 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
       </main>
       <aside class="list">
         <section class="card">
-          <p class="meta">How to use it</p>
-          <h2>Start with a question.</h2>
-          <p class="muted">Use the Ask page for a synthesis-first answer, then open the linked notes and absorbed articles behind it.</p>
+          <p class="meta">Default Flow</p>
+          <h2>Write there, think here.</h2>
+          <p class="muted">Obsidian remains the place to capture notes. This app is the cleaner layer for search, linked pages, imported documents, and synthesis.</p>
+        </section>
+        <section class="card">
+          <h2>Three places to start</h2>
+          <div class="list">
+            <a class="entry-link" href="/chat/index.html"><strong>Ask</strong><span class="muted">Get a synthesis first</span></a>
+            <a class="entry-link" href="/browse/index.html"><strong>Browse</strong><span class="muted">Scan the whole library</span></a>
+            <a class="entry-link" href="/sources/index.html"><strong>Add Docs</strong><span class="muted">Import files and URLs</span></a>
+          </div>
         </section>
         <section class="card">
           <h2>Top Folders</h2>
@@ -3759,9 +4154,14 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     <div class="wide-grid">
       <main class="list">
         <section class="card hero">
-          <span class="kicker">Sources</span>
-          <h1>Everything feeding the second brain.</h1>
-          <p class="muted">Raw notes stay untouched. Imported documents land in the inbox, get normalized into entries, and become searchable and linkable across the wiki.</p>
+          <span class="kicker">Add Docs</span>
+          <h1>Bring outside material into the same Obsidian-backed wiki.</h1>
+          <p class="muted">Use this page only for things that do not already live in Obsidian: PDFs, exported docs, copied markdown, or URLs you want searchable beside your notes.</p>
+        </section>
+        <section class="card">
+          <div class="mode-banner" data-runtime-mode>
+            Checking whether this is the local editable app or the hosted read-only site...
+          </div>
         </section>
         <section class="card">
           <div class="section-heading">
@@ -3825,8 +4225,8 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
         </section>
         <section class="card">
           <div class="callout">
-            <strong>Add anything</strong>
-            <p class="muted" style="margin:8px 0 0;">Use <code>python3 -m personal_wiki.cli add &lt;path-or-url&gt;</code> to copy a file or fetch a URL into the inbox, then rebuild the wiki around it.</p>
+            <strong>Fastest way to use this</strong>
+            <p class="muted" style="margin:8px 0 0;">Write notes in Obsidian, then run <code>python3 -m personal_wiki.cli open --config personal_wiki/config.local.json</code>. Use this Add Docs page only for outside files and URLs.</p>
           </div>
         </section>
       </aside>
@@ -3834,6 +4234,17 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
     <script>
     const addForm = document.querySelector('[data-add-form]');
     const addStatus = document.querySelector('[data-add-status]');
+    const runtimeMode = document.querySelector('[data-runtime-mode]');
+    const isLocalRuntime = ['127.0.0.1', 'localhost'].includes(window.location.hostname);
+    if (runtimeMode) {{
+      if (isLocalRuntime) {{
+        runtimeMode.innerHTML = '<strong>Local editable mode</strong><div class="muted" style="margin-top:8px;">Uploads and URL ingest work here. This is the mode to use when you want to add new material to the wiki.</div><div class="command-block">python3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>';
+      }} else {{
+        runtimeMode.innerHTML = '<strong>Hosted read-only mode</strong><div class="muted" style="margin-top:8px;">This hosted site is for reading, browsing, and asking questions. To add new documents, open the local app on your laptop and use the same Add Docs page there.</div><div class="command-block">cd personal-wiki\\npython3 -m personal_wiki.cli open --config personal_wiki/config.local.json</div>';
+        if (addForm) addForm.style.display = 'none';
+        if (addStatus) addStatus.textContent = 'This hosted site is read-only. Open the local app to add new documents.';
+      }}
+    }}
     if (addForm && addStatus) {{
       addForm.addEventListener('submit', async (event) => {{
         event.preventDefault();
@@ -4346,6 +4757,7 @@ def build_site(config: dict[str, Any]) -> dict[str, int]:
             + "\n",
             encoding="utf-8",
         )
+    sync_obsidian_compiled_wiki(config, entries, articles)
     return {
         "entries": len(entries),
         "articles": len(articles),

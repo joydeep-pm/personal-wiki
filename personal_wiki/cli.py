@@ -6,6 +6,7 @@ import json
 import shutil
 import textwrap
 import warnings
+import webbrowser
 from pathlib import Path
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -18,6 +19,7 @@ from .core import (
     answer_query,
     build_hosted_query_corpus,
     build_site,
+    ensure_obsidian_scaffold,
     ingest_sources,
     lint_wiki,
     load_config,
@@ -60,6 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compile raw entries into wiki markdown and site output",
         parents=[config_parent],
     )
+    subparsers.add_parser(
+        "obsidian-init",
+        help="Create the Obsidian-native raw/wiki/schema structure inside the configured vault",
+        parents=[config_parent],
+    )
     lint = subparsers.add_parser("lint", help="Run structural health checks on the built wiki", parents=[config_parent])
     lint.add_argument("--fix", action="store_true", help="Auto-fix safe generated-markdown issues")
     subparsers.add_parser("all", help="Run ingest and build", parents=[config_parent])
@@ -83,6 +90,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = subparsers.add_parser("serve", help="Serve the generated site locally", parents=[config_parent])
     serve.add_argument("--port", type=int, default=4010)
+    open_cmd = subparsers.add_parser(
+        "open",
+        help="Refresh the local wiki, open it in your browser, and serve it locally",
+        parents=[config_parent],
+    )
+    open_cmd.add_argument("--port", type=int, default=4010)
+    open_cmd.add_argument("--with-absorb", action="store_true", help="Also rerun absorb before opening")
+    open_cmd.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
 
     bundle = subparsers.add_parser(
         "bundle-hosted",
@@ -342,6 +357,10 @@ def run() -> None:
         stats = build_site(config)
         print(json.dumps({"built": stats, "site": f"{config['workspace_dir']}/site/index.html"}, indent=2))
 
+    if args.command == "obsidian-init":
+        scaffold = ensure_obsidian_scaffold(config)
+        print(json.dumps({"obsidian_scaffold": scaffold}, indent=2))
+
     if args.command == "lint":
         report = lint_wiki(config, fix=bool(args.fix))
         print(json.dumps(report, indent=2))
@@ -374,7 +393,15 @@ def run() -> None:
             payload["site"] = f"{config['workspace_dir']}/site/index.html"
         print(json.dumps(payload, indent=2))
 
-    if args.command == "serve":
+    if args.command in {"serve", "open"}:
+        if args.command == "open":
+            entries = ingest_sources(config)
+            open_payload: dict[str, object] = {"ingested": len(entries)}
+            if args.with_absorb:
+                open_payload["absorbed"] = absorb_entries(config)
+            open_payload["built"] = build_site(config)
+            print(json.dumps(open_payload, indent=2))
+
         directory = Path(config["workspace_dir"]) / "site"
 
         class WikiHandler(http.server.SimpleHTTPRequestHandler):
@@ -477,7 +504,13 @@ def run() -> None:
                     return
 
         with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), WikiHandler) as server:
-            print(f"Serving {directory} at http://127.0.0.1:{args.port}/index.html")
+            local_url = f"http://127.0.0.1:{args.port}/index.html"
+            print(f"Serving {directory} at {local_url}")
+            if args.command == "open" and not args.no_browser:
+                try:
+                    webbrowser.open(local_url)
+                except Exception:
+                    pass
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
